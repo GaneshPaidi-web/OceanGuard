@@ -1,0 +1,119 @@
+{
+  "version": 8,
+  "name": "OceanGuard Offline",
+  "metadata": {
+    "oceanguard:offline": true,
+    "description": "Self-contained local fallback basemap. No network tiles, satellite, terrain, or place search."
+  },
+  "sources": {
+    "land": {
+      "type": "geojson",
+      "data": "/static/maps/ne_50m_land.geojson",
+      "attribution": "Natural Earth"
+    },
+    "admin": {
+      "type": "geojson",
+      "data": "/static/maps/ne_50m_admin_0_boundary_lines_land.geojson",
+      "attribution": "Natural Earth"
+    },
+    "lakes": {
+      "type": "geojson",
+      "data": "/static/maps/ne_50m_lakes.geojson",
+      "attribution": "Natural Earth"
+    },
+    "rivers": {
+      "type": "geojson",
+      "data": "/static/maps/ne_50m_rivers_lake_centerlines.geojson",
+      "attribution": "Natural Earth"
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#dceefb"
+      }
+    },
+    {
+      "id": "land-fill",
+      "type": "fill",
+      "source": "land",
+      "paint": {
+        "fill-color": "#f4faf4",
+        "fill-opacity": 1
+      }
+    },
+    {
+      "id": "land-outline",
+      "type": "line",
+      "source": "land",
+      "paint": {
+        "line-color": "#8cc3e2",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          0, 0.6,
+          4, 0.9,
+          8, 1.2,
+          14, 1.6
+        ],
+        "line-opacity": 0.9
+      }
+    },
+    {
+      "id": "lakes-fill",
+      "type": "fill",
+      "source": "lakes",
+      "paint": {
+        "fill-color": "#cfe8fa",
+        "fill-opacity": 1
+      }
+    },
+    {
+      "id": "lakes-outline",
+      "type": "line",
+      "source": "lakes",
+      "paint": {
+        "line-color": "#a9cfe8",
+        "line-width": 0.7
+      }
+    },
+    {
+      "id": "rivers",
+      "type": "line",
+      "source": "rivers",
+      "paint": {
+        "line-color": "#a9cfe8",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          0, 0.4,
+          6, 0.8,
+          12, 1.4
+        ],
+        "line-opacity": 0.9
+      }
+    },
+    {
+      "id": "admin-boundaries",
+      "type": "line",
+      "source": "admin",
+      "paint": {
+        "line-color": "#a9c3d8",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          0, 0.4,
+          6, 0.8,
+          12, 1.2
+        ],
+        "line-dasharray": [2, 2],
+        "line-opacity": 0.8
+      }
+    }
+  ]
+}
