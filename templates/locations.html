@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Camera Map — OceanGuard AI</title>
+  <meta name="description" content="Set and persist the shore and pole camera locations used for OceanGuard AI event maps and PDF reports.">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/maplibre/maplibre-gl.css') }}">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌊</text></svg>">
+</head>
+<body>
+
+<div class="bg-animated" aria-hidden="true"></div>
+<div class="toast-container" id="toast-container" role="alert" aria-live="polite"></div>
+
+<nav class="navbar" role="navigation" aria-label="Main navigation">
+  <a href="/" class="navbar-brand">
+    <div class="brand-icon" aria-hidden="true">🌊</div>
+    Ocean<span class="brand-dot">Guard</span> AI
+  </a>
+  <ul class="navbar-links">
+    <li><a href="/">Upload</a></li>
+    <li><a href="/stream">Live Streams</a></li>
+    <li><a href="/locations" class="active">Camera Map</a></li>
+    <li><a href="/" class="btn-nav">⬆️ New Analysis</a></li>
+  </ul>
+</nav>
+
+<main>
+<div class="container">
+
+  <header class="results-header live-page-header">
+    <span class="hero-badge"><span class="pulse-dot"></span> Persistent camera setup</span>
+    <h1>Put your cameras on the map.</h1>
+    <p class="meta">
+      Set the shore and pole camera positions once. OceanGuard AI stores them
+      in <code>configs/camera_locations.json</code> and uses them for event
+      maps and downloadable PDF reports.
+    </p>
+  </header>
+
+  <div class="glass-card camera-map-info">
+    <strong>How person pins work:</strong>
+    search for a place, switch between street and satellite imagery, tilt
+    into 3D, then click the map or drag each camera marker to set its position.
+    Enter the compass heading the camera faces and its horizontal field of view
+    (70° is a sensible default). Person pins are approximate and are calculated
+    from the camera position, heading, field of view and the person's position
+    and size in the footage. If the network is unavailable, the map falls back
+    to a bundled coastline basemap and you can still type and save coordinates;
+    satellite, 3D terrain and place search need internet.
+  </div>
+
+  <section class="camera-map-grid" aria-label="Camera location settings">
+    {% for role, location in camera_locations.items() %}
+    <article class="glass-card camera-map-card"
+             data-camera-map="{{ role }}"
+             data-role-label="{{ camera_role_labels.get(role, role|title) }}">
+      <div class="live-stream-header">
+        <div>
+          <span class="live-stream-kicker">
+            {{ 'Drowning-risk camera' if role == 'shore' else 'Geofence camera' }}
+          </span>
+          <h2 class="live-stream-title">
+            {{ camera_role_labels.get(role, role|title) }}
+          </h2>
+          <p class="live-stream-desc">
+            {% if role == 'shore' %}
+            Used for drowning and distress event locations and shore reports.
+            {% else %}
+            Used for pole geofence-crossing event locations and pole reports.
+            {% endif %}
+          </p>
+        </div>
+        <span class="profile-badge {{ role }}">
+          {{ '🏖️' if role == 'shore' else '📷' }}
+          {{ role|title }}
+        </span>
+      </div>
+
+      <div class="camera-map-shell">
+        <div class="camera-map" data-map
+             aria-label="{{ camera_role_labels.get(role, role|title) }} location map"></div>
+        <div class="map-toolbar" data-map-toolbar role="group"
+             aria-label="Map style controls">
+          <button type="button" class="map-tool-btn is-active"
+                  data-map-style="streets" aria-pressed="true">🗺️ Streets</button>
+          <button type="button" class="map-tool-btn"
+                  data-map-style="satellite" aria-pressed="false">🛰️ Satellite</button>
+          <button type="button" class="map-tool-btn"
+                  data-map-3d aria-pressed="false">⛰️ 3D</button>
+        </div>
+        <div class="map-search" data-map-search>
+          <input type="search" data-map-search-input
+                 placeholder="Search a place…" aria-label="Search for a place">
+          <div class="map-search-results" data-map-search-results hidden></div>
+        </div>
+        <p class="map-load-status" data-map-load-status aria-live="polite"></p>
+        <span class="map-offline-badge" data-map-offline-badge hidden>
+          📴 Offline map
+        </span>
+      </div>
+
+      <form class="camera-location-form" data-location-form>
+        <div class="form-row">
+          <label for="{{ role }}-label">Camera label</label>
+          <input id="{{ role }}-label" data-label type="text"
+                 maxlength="80"
+                 value="{{ location.label or camera_role_labels.get(role, role|title) }}">
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="{{ role }}-lat">Latitude</label>
+            <input id="{{ role }}-lat" data-lat type="number"
+                   step="any" min="-90" max="90"
+                   placeholder="e.g. 15.2993"
+                   value="{{ location.lat if location.lat is not none else '' }}">
+          </div>
+          <div class="form-row">
+            <label for="{{ role }}-lng">Longitude</label>
+            <input id="{{ role }}-lng" data-lng type="number"
+                   step="any" min="-180" max="180"
+                   placeholder="e.g. 74.1240"
+                   value="{{ location.lng if location.lng is not none else '' }}">
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="{{ role }}-heading">Camera heading (degrees)</label>
+            <input id="{{ role }}-heading" data-heading type="number"
+                   step="0.1" min="0" max="360"
+                   placeholder="0 = north, 90 = east"
+                   value="{{ location.heading if location.heading is not none else '' }}">
+          </div>
+          <div class="form-row">
+            <label for="{{ role }}-fov">Horizontal FOV (degrees)</label>
+            <input id="{{ role }}-fov" data-fov type="number"
+                   step="0.1" min="10" max="170"
+                   value="{{ location.fov if location.fov is not none else 70 }}">
+          </div>
+        </div>
+
+        <p class="form-hint">
+          Click the map or drag the camera marker to set the location. Use the
+          map toolbar for satellite imagery and 3D terrain. Heading 0° = north,
+          90° = east. The saved values are reused for every future analysis.
+        </p>
+
+        <div class="camera-map-actions">
+          <button type="button" class="btn-secondary" data-use-location>
+            🎯 Use my location
+          </button>
+          <button type="submit" class="btn-primary" data-save-location>
+            💾 Save {{ role }} camera
+          </button>
+          <button type="button" class="btn-secondary btn-danger-soft" data-clear-location>
+            Clear
+          </button>
+          <span class="camera-map-status" data-location-status aria-live="polite"></span>
+        </div>
+      </form>
+    </article>
+    {% endfor %}
+  </section>
+
+  <div class="glass-card camera-map-info mt-md">
+    <strong>Retained permanently:</strong>
+    saved coordinates are written to
+    <code>configs/camera_locations.json</code>. If you move a camera, update
+    its marker here. Analyses and reports use the latest saved values.
+  </div>
+
+</div>
+</main>
+
+<footer role="contentinfo">
+  <span>🌊 OceanGuard AI — Drowning Detection System</span>
+  <span>Powered by D-FINE · MediaPipe · Flask</span>
+</footer>
+
+<script>
+  window.OCEANGUARD_CAMERA_LOCATIONS = {{ camera_locations | tojson }};
+</script>
+<script src="{{ url_for('static', filename='vendor/maplibre/maplibre-gl.js') }}"></script>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

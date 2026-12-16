@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "dynamic_water_mode": true,
+  "anchor": "feet",
+  "hold_seconds": 0.0,
+  "clear_seconds": 3.0,
+  "min_track_age": 0.0,
+  "require_in_water": false,
+  "min_water_ratio": 0.0,
+  "exclude_platforms": true,
+  "platform_class_ids": [8],
+  "zones": []
+}

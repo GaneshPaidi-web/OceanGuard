@@ -1,16 +1,41 @@
 # AquaGuard pipeline configuration
 # ================================
 # Values here are defaults; environment variables override them:
-#   DFINE_ONNX, POSE_MODEL, BATCH_SIZE, ENABLE_TTA, SAMPLE_FPS,
-#   MAX_UPLOAD_MB, STREAM_SOURCE, HOST, PORT
+#   DFINE_ONNX, DFINE_CONF, DFINE_CONF_FAR, DISTANCE_ADAPTIVE,
+#   FAR_BOX_RATIO, NEAR_BOX_RATIO, CAMERA_ROLE, ENABLE_POSE,
+#   CLASSIFY_RISK, DROWNING_ALERTS, CROSSING_CONFIRM_HITS, POSE_MODEL,
+#   BATCH_SIZE, ENABLE_TTA, SUPERRES, SUPERRES_MODEL, SUPERRES_SCALE,
+#   SAMPLE_FPS, MAX_UPLOAD_MB, STREAM_SOURCE, STREAM_SOURCE_SHORE,
+#   STREAM_SOURCE_POLE, HOST, PORT
 #
 # Select a different file with AQUAGUARD_CONFIG=/path/to/file.yaml
 # or `python video_processor.py --config ...`.
 
 detector:
-  # Fine-tuned models usually improve small-person recall; point this at
-  # models/dfine_s_drowning.onnx after running tools/train_dfine.py.
+  # Stock COCO D-FINE ONNX (person, boat, surfboard, ...). It is well
+  # calibrated for beach/surface footage. Point at models/dfine_swimmer with
+  # DFINE_ONNX if you need the custom swimmer classes (lower conf to ~0.25,
+  # because that model's scores are much lower).
   onnx: models/dfine_s_coco.onnx
+  conf: 0.45              # near / short-distance threshold (also fixed mode)
+  # Distance-adaptive confidence: this lets one config handle a long-distance
+  # camera (small people) and a short-distance camera (large people).
+  #   far/small boxes  -> conf_far
+  #   near/large boxes -> conf
+  #   in-between sizes -> linear blend
+  # Set distance_adaptive: false to use one fixed `conf` for every box.
+  distance_adaptive: true
+  conf_far: 0.20           # long-distance / small-person threshold
+  far_box_ratio: 0.12      # box height / frame height below this = "far"
+  near_box_ratio: 0.28     # box height / frame height above this = "near"
+  # Camera role. "shore" runs the full drowning pipeline. Use
+  # configs/cameras/pole.yaml for a pole camera that only emits geofence
+  # crossings.
+  camera_role: shore
+  enable_pose: true
+  classify_risk: true
+  drowning_alerts: true
+  crossing_confirm_hits: 3
   pose: models/pose_landmarker_lite.task
   batch_size: 8            # tiles per ONNX call (lower on small RAM)
   tta: false               # horizontal-flip test-time augmentation (slower)
@@ -22,22 +47,52 @@ detector:
   max_pose_tracks: 8       # largest in-water people get MediaPipe each frame
   use_learned_risk_model: true
 
+  # Temporal drowningpackage model (BiGRU + scale-invariant rules over 6s window).
+  drowning_package: models/drowningpackage
+  use_drowning_package: true
+  drowning_package_mode: fused   # fused | gru | rule
+  drowning_package_weight: 0.70
+
+  # Optional appearance classifier trained on cropped persons (Swimming vs
+  # Distress). Train it with tools/train_behavior_classifier.py, then set
+  # use_behavior_model: true. Disabled by default.
+  behavior_onnx: models/behavior_clf.onnx
+  use_behavior_model: false
+  behavior_weight: 0.55    # max contribution of the appearance cue
+  behavior_interval: 0.5   # seconds between classifier runs per track
+  behavior_min_box: 48     # skip crops smaller than this (pixels)
+
+  # Box-focused super-resolution. Applied to the person crop before pose and
+  # behaviour inference (the detector itself still sees the full frame).
+  # Only boxes within [min_box, max_box] pixels are processed.
+  superres: true
+  superres_model: models/superres/ESPCN_x2.pb   # ESPCN/EDSR/FSRCNN/LapSRN
+  superres_scale: 2
+  superres_min_box: 24
+  superres_max_box: 160
+  superres_max_side: 640
+  superres_sharpen: true
+  superres_clahe: false
+
 processing:
   sample_fps: 2.0          # 2 frames/s is enough for drowning behaviour
   max_upload_mb: 500
   force_underwater: false  # override scene detection for murky footage
 
 stream:
-  source: ""               # "" -> webcam 0; or RTSP URL / video path / "0"
+  # The live page runs independent shore and pole feeds. Set a role-specific
+  # source for each camera; they fall back to `source` when left blank.
+  source: ""               # shared fallback: "" -> webcam 0
+  shore_source: ""         # e.g. "0", "rtsp://...", or a video file path
+  pole_source: ""          # e.g. "1", "rtsp://...", or a video file path
   max_width: 960
   min_process_interval: 0.7
 
 geofence:
-  # Rip-current / open-water geofencing. Zones, timing and boat exclusion
-  # live in configs/geofence.json (the Live Stream page can draw and save
-  # zones there). Set enabled: true here to force it on, false to force it
-  # off, or leave null to obey "enabled" inside geofence.json.
-  enabled: null
+  # Default/shore profile: drowning risk only, no geofence crossings.
+  # Geofence is pole-camera behaviour; see configs/cameras/pole.yaml.
+  # Zones/timing still live in configs/geofence.json for pole use.
+  enabled: false
   config_file: configs/geofence.json
 
 server:

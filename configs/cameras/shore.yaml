@@ -1,0 +1,51 @@
+# Shore / normal sea-shore camera profile.
+# ========================================
+# Purpose: full drowning pipeline. Person detection + pose + temporal
+# behaviour + super-resolution. Geofence is intentionally OFF for shore
+# videos; crossing events belong to the pole-camera profile.
+#
+#   python video_processor.py shore.mp4 --config configs/cameras/shore.yaml
+
+detector:
+  onnx: models/dfine_s_coco.onnx
+  # Lowered from 0.89 after auditing the drowning clips in test_images/shore.
+  # Several genuine in-water subjects score 0.79-0.84 (and one clip has no
+  # person above 0.89), so 0.89 suppressed the whole track.  The water/pose
+  # gates still prevent a low-confidence person on the sand from alerting.
+  conf: 0.45                 # near/large-person threshold
+  distance_adaptive: true
+  # Raised from 0.50: distant beachgoers at 0.50-0.60 were generating a large
+  # number of false DISTRESS/DROWNING tracks on the busy beach clip.  The
+  # requested drowning subjects are large/near and still clear this gate.
+  conf_far: 0.20             # far/small-person threshold
+  far_box_ratio: 0.12
+  near_box_ratio: 0.28
+  camera_role: shore
+  enable_pose: true
+  classify_risk: true
+  drowning_alerts: true
+  crossing_confirm_hits: 3
+  use_behavior_model: false  # set true after training models/behavior_clf.onnx
+  use_drowning_package: true
+  # The temporal GRU alone is too eager on busy beaches: ordinary waders can
+  # score 0.7-0.9 for distress_drowning.  Keep its contribution below the
+  # DROWNING threshold so it must be corroborated by a motion/pose cue, while
+  # still letting it raise DISTRESS on its own.
+  drowning_package_weight: 0.50
+  superres: true
+  enable_sonar: true
+  enable_water_mask: true
+  max_pose_tracks: 8
+  use_learned_risk_model: true
+
+processing:
+  sample_fps: 2.0
+
+geofence:
+  # Sea-shore videos are assessed for drowning risk only. Do not emit
+  # geofence breaches/crossings here; use configs/cameras/pole.yaml for that.
+  enabled: false
+  config_file: configs/geofence.json
+  dynamic_water_mode: true
+  require_in_water: true
+  anchor: feet

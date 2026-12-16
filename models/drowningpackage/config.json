@@ -1,0 +1,21 @@
+{
+  "tile": 1024,
+  "conf": 0.25,
+  "fps": 5,
+  "win_seconds": 6,
+  "eval_every": 5,
+  "camera": "fixed",
+  "rule_params": {
+    "motion_ref": 0.06,
+    "disp_ref": 2.0
+  },
+  "classes": [
+    "normal_swimming",
+    "treading_floating",
+    "playing_wading",
+    "distress_drowning"
+  ],
+  "thr": 0.6,
+  "persist": 4,
+  "mode": "rule"
+}

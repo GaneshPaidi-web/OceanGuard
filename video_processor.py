@@ -32,6 +32,121 @@ from detection_pipeline import (
 )
 
 
+# A NORMAL track is only useful in the shore track summary when the same
+# tracker ID persists for a few sampled frames.  One- or two-frame normal
+# detections are usually background people / detector flicker.
+SHORE_NORMAL_MIN_OBSERVATIONS = 3
+
+
+def filter_shore_track_summary(
+    track_summary: Dict[int, dict],
+    camera_role: str,
+    min_normal_observations: int = SHORE_NORMAL_MIN_OBSERVATIONS,
+) -> Dict[int, dict]:
+    """Filter transient NORMAL tracks from a shore camera summary.
+
+    DROWNING and DISTRESS tracks are always kept.  A NORMAL track is kept
+    only when its track ID was observed at least ``min_normal_observations``
+    times.  Pole cameras are returned unchanged because their summary is
+    geofence-oriented.
+    """
+    if (camera_role or "").lower() != "shore":
+        return dict(track_summary)
+
+    minimum = max(1, int(min_normal_observations))
+    return {
+        track_id: summary
+        for track_id, summary in track_summary.items()
+        if summary.get("max_risk") != "NORMAL"
+        or int(summary.get("observations", 0)) >= minimum
+    }
+
+
+def _frame_metrics(frame, box) -> dict:
+    """Return normalised footage coordinates for an event/person."""
+    if frame is None or box is None or len(box) < 4:
+        return {}
+    try:
+        height, width = frame.shape[:2]
+        if height <= 0 or width <= 0:
+            return {}
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        box_h = max(0.0, y2 - y1)
+        return {
+            "frame_width": int(width),
+            "frame_height": int(height),
+            "frame_x": round(((x1 + x2) / 2.0) / width, 4),
+            "frame_y": round(((y1 + y2) / 2.0) / height, 4),
+            "bbox_height_ratio": round(box_h / height, 4),
+        }
+    except Exception:
+        return {}
+
+
+def _save_person_snapshot(
+    frame,
+    box,
+    output_dir: Path,
+    filename: str,
+) -> Optional[str]:
+    """Save a padded crop of one detected person as a JPEG snapshot.
+
+    The snapshot is taken from the original frame (not the annotated
+    overlay) so the review cards show the person clearly.  Returns the file
+    name when the write succeeds, otherwise ``None``.
+    """
+    if frame is None:
+        return None
+
+    try:
+        height, width = frame.shape[:2]
+        if height <= 0 or width <= 0:
+            return None
+
+        if box is None or len(box) < 4:
+            crop = frame.copy()
+        else:
+            x1, y1, x2, y2 = [float(v) for v in box[:4]]
+            box_w = max(1.0, x2 - x1)
+            box_h = max(1.0, y2 - y1)
+            pad = max(8, int(round(0.18 * max(box_w, box_h))))
+            left = max(0, int(round(x1)) - pad)
+            top = max(0, int(round(y1)) - pad)
+            right = min(width, int(round(x2)) + pad)
+            bottom = min(height, int(round(y2)) + pad)
+            if right <= left or bottom <= top:
+                crop = frame.copy()
+            else:
+                crop = frame[top:bottom, left:right]
+
+        if crop is None or crop.size == 0:
+            return None
+
+        crop_h, crop_w = crop.shape[:2]
+        if crop_w > 720:
+            scale = 720.0 / crop_w
+            crop = cv2.resize(
+                crop,
+                (720, max(1, int(round(crop_h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        elif crop_w < 240:
+            scale = 240.0 / max(1, crop_w)
+            crop = cv2.resize(
+                crop,
+                (240, max(1, int(round(crop_h * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+
+        path = Path(output_dir) / filename
+        ok = cv2.imwrite(
+            str(path), crop, [int(cv2.IMWRITE_JPEG_QUALITY), 88]
+        )
+        return filename if ok else None
+    except Exception:
+        return None
+
+
 # --------------------------------------------------
 # FFMPEG DISCOVERY
 # --------------------------------------------------
@@ -73,6 +188,7 @@ class ProcessingResult:
     alerts: List[dict] = field(default_factory=list)
     stats: Dict[str, object] = field(default_factory=dict)
     tracks: List[dict] = field(default_factory=list)
+    risk_people: List[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -85,6 +201,7 @@ class ProcessingResult:
             "alerts": self.alerts,
             "stats": self.stats,
             "tracks": self.tracks,
+            "risk_people": self.risk_people,
         }
 
 
@@ -171,6 +288,7 @@ class VideoProcessor:
         prev_levels: Dict[int, str] = {}
         track_summary: Dict[int, dict] = {}
         max_risk_seen: Dict[int, str] = {}
+        risk_people_by_track: Dict[int, dict] = {}
 
         frame_index = 0
         sample_count = 0
@@ -182,12 +300,18 @@ class VideoProcessor:
         csv_writer = csv.writer(csv_file)
         csv_writer.writerow([
             "frame_index", "timestamp_seconds", "track_id", "confirmed",
+            "camera_role", "consecutive_hits",
             "risk_level", "risk_score", "risk_confidence",
             "detection_confidence", "movement_status", "speed_px_s",
             "stationary_seconds", "in_water", "water_ratio",
-            "body_angle_deg", "pose_visibility", "source",
-            "geofence_breach", "geofence_zone", "on_platform",
-            "x1", "y1", "x2", "y2", "reasons",
+            "body_angle_deg", "pose_visibility",
+            "face_visibility", "head_pitch_deg", "head_tilt_back",
+            "mouth_at_water", "face_down",
+            "arm_motion", "arm_push_down", "arm_flail",
+            "leg_motion", "leg_asymmetry", "leg_coordination",
+            "risk_cues", "source",
+            "geofence_breach", "geofence_event", "geofence_zone",
+            "on_platform", "x1", "y1", "x2", "y2", "reasons",
         ])
 
         # Optional feature dump for tools/train_risk_model.py.  The ``label``
@@ -242,17 +366,22 @@ class VideoProcessor:
                     level = entry["risk_level"]
 
                     # Per-track summary
+                    score = float(entry.get("score") or 0.0)
                     summary = track_summary.setdefault(tid, {
                         "track_id": tid,
                         "first_seen": entry["timestamp"],
                         "last_seen": entry["timestamp"],
                         "max_risk": "NORMAL",
+                        "max_score": 0.0,
                         "in_water": False,
                         "geofence": False,
                         "best_confidence": 0.0,
                         "reasons": [],
+                        "observations": 0,
                     })
+                    summary["observations"] += 1
                     summary["last_seen"] = entry["timestamp"]
+                    summary["max_score"] = max(summary["max_score"], score)
                     summary["in_water"] = summary["in_water"] or bool(entry["in_water"])
                     summary["geofence"] = summary["geofence"] or bool(
                         entry.get("geofence_breach")
@@ -273,6 +402,19 @@ class VideoProcessor:
                         key = (tid, level)
                         if key not in alerted:
                             alerted.add(key)
+                            snapshot_name = _save_person_snapshot(
+                                frame,
+                                entry.get("box"),
+                                output_dir,
+                                (
+                                    f"{run_id}_{base}_alert_{tid}_"
+                                    f"{level.lower()}_{entry['frame_index']}.jpg"
+                                ),
+                            )
+                            reason_text = "; ".join(entry["reasons"][:4])
+                            frame_metrics = _frame_metrics(
+                                frame, entry.get("box")
+                            )
                             alerts.append({
                                 "timestamp": entry["timestamp"],
                                 "frame": entry["frame_index"],
@@ -283,8 +425,32 @@ class VideoProcessor:
                                 "confidence": entry["confidence"],
                                 "score": entry["score"],
                                 "in_water": entry["in_water"],
-                                "reasons": "; ".join(entry["reasons"][:4]),
+                                "reasons": reason_text,
+                                "snapshot_name": snapshot_name,
+                                **frame_metrics,
                             })
+
+                            # Keep one review card per person, preferring the
+                            # highest risk level reached by that track.
+                            previous_person = risk_people_by_track.get(tid)
+                            if (
+                                previous_person is None
+                                or RISK_PRIORITY.get(level, 0)
+                                > RISK_PRIORITY.get(
+                                    previous_person["risk_level"], 0
+                                )
+                            ):
+                                risk_people_by_track[tid] = {
+                                    "track_id": tid,
+                                    "risk_level": level,
+                                    "timestamp": entry["timestamp"],
+                                    "confidence": entry["confidence"],
+                                    "score": entry["score"],
+                                    "in_water": entry["in_water"],
+                                    "snapshot_name": snapshot_name,
+                                    "reasons": reason_text,
+                                    **frame_metrics,
+                                }
                     # Geofence (rip-current) alert: one per track crossing.
                     if (
                         entry.get("geofence_breach")
@@ -294,6 +460,18 @@ class VideoProcessor:
                         key = (tid, "GEOFENCE")
                         if key not in alerted:
                             alerted.add(key)
+                            snapshot_name = _save_person_snapshot(
+                                frame,
+                                entry.get("box"),
+                                output_dir,
+                                (
+                                    f"{run_id}_{base}_geofence_{tid}_"
+                                    f"{entry['frame_index']}.jpg"
+                                ),
+                            )
+                            frame_metrics = _frame_metrics(
+                                frame, entry.get("box")
+                            )
                             alerts.append({
                                 "timestamp": entry["timestamp"],
                                 "frame": entry["frame_index"],
@@ -308,14 +486,19 @@ class VideoProcessor:
                                     entry.get("geofence_reason")
                                     or "Person crossed the safety geofence"
                                 ),
+                                "snapshot_name": snapshot_name,
+                                **frame_metrics,
                             })
                     prev_levels[tid] = level
 
+                    feats = entry.get("features") or {}
                     csv_writer.writerow([
                         entry["frame_index"],
                         entry["timestamp"],
                         tid,
                         entry["confirmed"],
+                        entry.get("camera_role", "shore"),
+                        entry.get("consecutive_hits", 0),
                         level,
                         entry["score"],
                         entry["confidence"],
@@ -327,8 +510,26 @@ class VideoProcessor:
                         entry["water_ratio"],
                         entry["body_angle_deg"],
                         entry["pose_visibility"],
+                        round(float(feats.get("face_visibility", 0.0)), 2),
+                        round(float(feats.get("head_pitch_deg", 0.0)), 1),
+                        int(float(feats.get("head_tilt_back", 0.0)) >= 0.5),
+                        int(float(feats.get("mouth_at_water", 0.0)) >= 0.5),
+                        int(float(feats.get("face_down", 0.0)) >= 0.5),
+                        round(float(feats.get("arm_motion", 0.0)), 3),
+                        round(float(feats.get("arm_push_down", 0.0)), 3),
+                        round(float(feats.get("arm_flail", 0.0)), 3),
+                        round(float(feats.get("leg_motion", 0.0)), 3),
+                        round(float(feats.get("leg_asymmetry", 1.0)), 2),
+                        round(float(feats.get("leg_coordination", 1.0)), 2),
+                        "; ".join(
+                            f"{name}={value:.2f}"
+                            for name, value in sorted(
+                                (entry.get("cues") or {}).items()
+                            )
+                        ),
                         entry["source"],
                         entry.get("geofence_breach", False),
+                        entry.get("geofence_event", False),
                         entry.get("geofence_zone") or "",
                         entry.get("on_platform", False),
                         round(entry["box"][0], 2),
@@ -339,7 +540,6 @@ class VideoProcessor:
                     ])
 
                     if feature_writer is not None:
-                        feats = entry.get("features") or {}
                         feature_writer.writerow(
                             [
                                 Path(input_path).name,
@@ -439,6 +639,15 @@ class VideoProcessor:
         # --------------------------------------------------
         # STATS
         # --------------------------------------------------
+        # Keep the scene-level water flag based on every detected track, not
+        # just the tracks that survive the shore summary filter.
+        all_tracks_in_water = any(
+            s["in_water"] for s in track_summary.values()
+        )
+        track_summary = filter_shore_track_summary(
+            track_summary, self.pipeline.config.camera_role
+        )
+
         drowning_tracks = {s["track_id"] for s in track_summary.values()
                            if s["max_risk"] == "DROWNING"}
         distress_tracks = {s["track_id"] for s in track_summary.values()
@@ -462,7 +671,11 @@ class VideoProcessor:
             "elapsed_seconds": round(elapsed, 1),
             "throughput_fps": round(sample_count / elapsed, 2) if elapsed > 0 else 0.0,
             "scene_type": self.pipeline.scene_type,
+            "camera_role": self.pipeline.config.camera_role,
+            "crossing_confirm_hits": self.pipeline.config.crossing_confirm_hits,
             "conf_threshold": self.pipeline.confidence_threshold,
+            "conf_far": self.pipeline.far_confidence_threshold,
+            "distance_adaptive": self.pipeline.distance_adaptive,
             "total_detections": total_detections,
             "unique_tracks": len(track_summary),
             "confirmed_tracks": sum(1 for s in track_summary.values()
@@ -479,13 +692,26 @@ class VideoProcessor:
             ),
             "water_scene": self.pipeline.scene_type in
                            ("underwater", "sonar") or
-                           any(s["in_water"] for s in track_summary.values()),
+                           all_tracks_in_water,
             "alert_count": len(alerts),
         }
 
         tracks = sorted(
             track_summary.values(),
-            key=lambda s: (RISK_PRIORITY.get(s["max_risk"], 0), s["last_seen"]),
+            key=lambda s: (
+                RISK_PRIORITY.get(s["max_risk"], 0),
+                s.get("max_score", 0.0),
+                s["last_seen"],
+            ),
+            reverse=True,
+        )
+        risk_people = sorted(
+            risk_people_by_track.values(),
+            key=lambda p: (
+                RISK_PRIORITY.get(p["risk_level"], 0),
+                float(p.get("confidence") or 0.0),
+                float(p.get("timestamp") or 0.0),
+            ),
             reverse=True,
         )
 
@@ -501,6 +727,7 @@ class VideoProcessor:
             alerts=alerts,
             stats=stats,
             tracks=tracks,
+            risk_people=risk_people,
         )
 
     # --------------------------------------------------
@@ -569,20 +796,54 @@ class VideoProcessor:
         cv2.imwrite(str(output_path), annotated)
 
         alerts = []
+        risk_people = []
         for entry in results:
             if entry["risk_level"] in ("DROWNING", "DISTRESS"):
+                tid = int(entry["track_id"])
+                level = entry["risk_level"]
+                snapshot_name = _save_person_snapshot(
+                    image,
+                    entry.get("box"),
+                    output_dir,
+                    f"{run_id}_{base}_alert_{tid}_{level.lower()}_0.jpg",
+                )
+                reason_text = "; ".join(entry["reasons"][:4])
+                frame_metrics = _frame_metrics(
+                    image, entry.get("box")
+                )
                 alerts.append({
                     "timestamp": 0.0,
                     "frame": 0,
-                    "track_id": entry["track_id"],
-                    "risk_level": entry["risk_level"],
+                    "track_id": tid,
+                    "risk_level": level,
                     "alert_type": "RISK",
                     "geofence_zone": None,
                     "confidence": entry["confidence"],
                     "score": entry["score"],
                     "in_water": entry["in_water"],
-                    "reasons": "; ".join(entry["reasons"][:4]),
+                    "reasons": reason_text,
+                    "snapshot_name": snapshot_name,
+                    **frame_metrics,
                 })
+                risk_people.append({
+                    "track_id": tid,
+                    "risk_level": level,
+                    "timestamp": 0.0,
+                    "confidence": entry["confidence"],
+                    "score": entry["score"],
+                    "in_water": entry["in_water"],
+                    "snapshot_name": snapshot_name,
+                    "reasons": reason_text,
+                    **frame_metrics,
+                })
+
+        risk_people.sort(
+            key=lambda p: (
+                RISK_PRIORITY.get(p["risk_level"], 0),
+                float(p.get("confidence") or 0.0),
+            ),
+            reverse=True,
+        )
 
         if progress is not None:
             progress(1.0, "Done")
@@ -592,15 +853,26 @@ class VideoProcessor:
             output_name=output_name,
             preview_name=output_name,
             alerts=alerts,
+            risk_people=risk_people,
             stats={
                 "source_name": Path(input_path).name,
                 "width": image.shape[1],
                 "height": image.shape[0],
                 "scene_type": self.pipeline.scene_type,
+                "camera_role": self.pipeline.config.camera_role,
+                "crossing_confirm_hits": self.pipeline.config.crossing_confirm_hits,
                 "conf_threshold": self.pipeline.confidence_threshold,
+                "conf_far": self.pipeline.far_confidence_threshold,
+                "distance_adaptive": self.pipeline.distance_adaptive,
                 "unique_tracks": len(results),
                 "total_detections": len(results),
                 "alert_count": len(alerts),
+                "geofence_count": sum(
+                    1 for r in results if r.get("geofence_breach")
+                ),
+                "geofence_alert_count": sum(
+                    1 for a in alerts if a.get("alert_type") == "GEOFENCE"
+                ),
                 "drowning_count": sum(1 for r in results if r["risk_level"] == "DROWNING"),
                 "distress_count": sum(1 for r in results if r["risk_level"] == "DISTRESS"),
                 "normal_count": sum(1 for r in results if r["risk_level"] == "NORMAL"),
@@ -653,6 +925,24 @@ def main():
                         help="YAML config (default: configs/pipeline.yaml)")
     parser.add_argument("--onnx", default=None)
     parser.add_argument("--pose", default=None)
+    parser.add_argument("--conf", type=float, default=None,
+                        help="Near/large-person confidence. Passing this "
+                             "without --conf-far switches to fixed-threshold "
+                             "mode (one threshold for every box).")
+    parser.add_argument("--conf-far", type=float, default=None,
+                        help="Far/small-person confidence for distance-adaptive "
+                             "mode")
+    parser.add_argument("--no-distance-adaptive", action="store_true",
+                        help="Disable size-based thresholds; use --conf for "
+                             "every box")
+    parser.add_argument("--far-box-ratio", type=float, default=None,
+                        help="Box-height/frame-height fraction treated as far "
+                             "(default 0.12)")
+    parser.add_argument("--near-box-ratio", type=float, default=None,
+                        help="Box-height/frame-height fraction treated as near "
+                             "(default 0.28)")
+    parser.add_argument("--drowning-package", default=None)
+    parser.add_argument("--no-drowning-package", action="store_true")
     parser.add_argument("--sample-fps", type=float, default=None)
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--force-underwater", action="store_true")
@@ -676,6 +966,25 @@ def main():
         kwargs["onnx_path"] = args.onnx
     if args.pose:
         kwargs["pose_model_path"] = args.pose
+    if args.conf is not None:
+        kwargs["det_conf"] = args.conf
+    if args.conf_far is not None:
+        kwargs["conf_far"] = args.conf_far
+    if args.far_box_ratio is not None:
+        kwargs["far_box_ratio"] = args.far_box_ratio
+    if args.near_box_ratio is not None:
+        kwargs["near_box_ratio"] = args.near_box_ratio
+    # A bare --conf means "use exactly this threshold" (the old behavior).
+    # Keep adaptive mode only when the user also supplies --conf-far.
+    if args.conf is not None and args.conf_far is None:
+        kwargs["distance_adaptive"] = False
+    if args.no_distance_adaptive:
+        kwargs["distance_adaptive"] = False
+    if args.drowning_package:
+        kwargs["drowning_package_dir"] = args.drowning_package
+        kwargs["use_drowning_package"] = True
+    if args.no_drowning_package:
+        kwargs["use_drowning_package"] = False
     if args.tta:
         kwargs["tta"] = True
     if args.batch_size:

@@ -67,8 +67,11 @@ DISTRESS_EXIT_SECONDS = 1.20
 
 MIN_TRACK_AGE_SECONDS = 0.70
 
-# Water gating.
-IN_WATER_THRESHOLD = 0.35
+# Water gating.  A tight person box contains part of the body, so a person
+# standing waist-deep in grey-green water often measures only ~0.22-0.28
+# water in the lower-body region.  Keep the gate low enough to include those
+# cases; the visual/pose cues still have to agree before an alert is raised.
+IN_WATER_THRESHOLD = 0.20
 LAND_SCORE_MULTIPLIER = 0.12
 
 # Minimum number of critical cues to allow a fast escalation.
@@ -88,6 +91,22 @@ FEATURE_ORDER = (
     "arm_asymmetry",
     "body_horizontal",
     "ema_score",
+    # Extended pose / 18-indicator features.  Existing trained bundles keep
+    # their own feature list, so adding these does not break old models.
+    "arm_motion",
+    "arm_push_down",
+    "arm_flail",
+    "leg_motion",
+    "leg_asymmetry",
+    "leg_coordination",
+    "face_visibility",
+    "head_pitch_deg",
+    "head_tilt_back",
+    "mouth_at_water",
+    "face_down",
+    "speed_drop",
+    "head_transitions",
+    "angle_range_deg",
 )
 
 
@@ -126,6 +145,12 @@ class _TrackState:
     was_high: bool = False
     last_pose_vis: float = 0.0
     pose_lost_since: Optional[float] = None
+    head_visibility: Deque[Tuple[float, bool]] = field(
+        default_factory=lambda: deque(maxlen=64)
+    )
+    body_angles: Deque[Tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=64)
+    )
 
 
 # --------------------------------------------------
@@ -238,6 +263,11 @@ class RiskEngine:
         pose: Optional[dict] = None,
         body_horizontal_progress: Optional[float] = None,
         camera_motion: Optional[Sequence[float]] = None,
+        appearance_prob: Optional[float] = None,
+        appearance_weight: float = 0.55,
+        temporal_prob: Optional[float] = None,
+        temporal_weight: float = 0.70,
+        temporal_label: Optional[str] = None,
     ) -> RiskAssessment:
         """
         Update risk for one track.
@@ -251,6 +281,8 @@ class RiskEngine:
         pose : dict with visibility_fraction, body_angle_deg,
                head_below_hip, arm_asymmetry, head_visible
         body_horizontal_progress : optional forward speed (body lengths/s)
+        appearance_prob : optional P(distress) from a person-crop classifier
+        appearance_weight : maximum weight of the appearance cue
         """
         x1, y1, x2, y2 = [float(v) for v in box]
         width = max(1.0, x2 - x1)
@@ -292,6 +324,18 @@ class RiskEngine:
         # Remove the global scene velocity from the track velocity.
         speed_norm = max(0.0, float(speed_px_s) / scale - camera_speed_norm)
 
+        # Immediate active-to-still transition.  ``inactivity`` is deliberately
+        # slow; this feature catches the first seconds after a swimmer stops.
+        prior = [h for h in history[:-1] if h[0] >= timestamp - 2.0]
+        prior_speed_norm = 0.0
+        if prior:
+            prior_speed_norm = max(
+                0.0,
+                float(np.median([h[4] for h in prior[-3:]])) / scale
+                - camera_speed_norm,
+            )
+        speed_drop = max(0.0, prior_speed_norm - speed_norm)
+
         recent = [h for h in history if h[0] >= timestamp - 3.0]
         straightness = 1.0
         if len(recent) >= 2:
@@ -327,12 +371,27 @@ class RiskEngine:
             if len(signs) >= 2:
                 bob_cycles = int(np.sum(signs[1:] != signs[:-1]))
 
-        # Sinking trend: positive means moving down the image.
+        # Sinking & submersion trend: positive means moving down the image.
         sink_slope = 0.0
+        top_sink_slope = 0.0
+        shrink_ratio = 0.0
+        ref_height = height
         if len(window) >= 3:
+            win_times = [h[0] for h in window]
             sink_slope = (
+                _linear_slope([h[2] for h in window], win_times) - camera_dy
+            ) / scale
+            ref_height = max(h[3] for h in window)
+            if ref_height > 1.0:
+                shrink_ratio = max(0.0, (ref_height - height) / ref_height)
+            # Measure recent 2.5s head-drop rate for foreground submersion.
+            sub_win = [h for h in window if h[0] >= timestamp - 2.5]
+            if len(sub_win) < 3:
+                sub_win = window
+            sub_times = [h[0] for h in sub_win]
+            top_sink_slope = (
                 _linear_slope(
-                    [h[2] for h in window], [h[0] for h in window]
+                    [h[2] - 0.5 * h[3] for h in sub_win], sub_times
                 ) - camera_dy
             ) / scale
 
@@ -391,20 +450,39 @@ class RiskEngine:
                         f"(range {bob_std:.2f} body lengths)",
                     ))
 
-            # 4. Sinking.  Only meaningful for a person who is otherwise
-            # staying put; a diver / swimmer moving down is not sinking.
-            if (
-                sink_slope > 0.03
-                and speed_norm < 0.22
-                and horizontal_speed_norm < 0.18
-            ):
-                sinking = 0.66 * _smoothstep(sink_slope, 0.03, 0.18)
+            # 4. Sinking / submersion.  Slow downward drift uses total speed to
+            # avoid flagging swimmers; active submersion checks horizontal speed
+            # so rapid vertical sinking is still detected.
+            if horizontal_speed_norm < 0.22:
+                body_sink = (
+                    0.66 * _smoothstep(sink_slope, 0.03, 0.18)
+                    if (sink_slope > 0.03 and speed_norm < 0.22 and horizontal_speed_norm < 0.18)
+                    else 0.0
+                )
+                submersion = (
+                    0.84
+                    * _smoothstep(top_sink_slope, 0.14, 0.34)
+                    * _smoothstep(shrink_ratio, 0.30, 0.58)
+                    if (
+                        ref_height >= 80.0
+                        and sink_slope > 0.04
+                        and top_sink_slope > 0.14
+                        and shrink_ratio >= 0.35
+                    ) else 0.0
+                )
+                sinking = max(body_sink, submersion)
                 if sinking > 0.06:
                     cues["sinking"] = sinking
-                    active_notes.append((
-                        sinking,
-                        f"Downward drift {sink_slope:.2f} body/s (sinking)",
-                    ))
+                    if submersion >= body_sink and submersion > 0.06:
+                        active_notes.append((
+                            sinking,
+                            f"Submerging ({shrink_ratio:.0%} body height under water)",
+                        ))
+                    else:
+                        active_notes.append((
+                            sinking,
+                            f"Downward drift {sink_slope:.2f} body/s (sinking)",
+                        ))
 
         # Pose-based cues work in any scene but need water context to be
         # decisive.  On land they only add a small amount.
@@ -414,6 +492,36 @@ class RiskEngine:
         head_below = bool(pose.get("head_below_hip", False))
         head_visible = bool(pose.get("head_visible", True))
         asymmetry = float(pose.get("arm_asymmetry", 0.0) or 0.0)
+
+        # Track head visibility transitions (repeated submerging/resurfacing)
+        # and body-angle variation (balance loss) without changing the fixed
+        # learned-model feature vector.
+        head_vis_value = pose.get("head_visible")
+        if head_vis_value is not None:
+            state.head_visibility.append((timestamp, bool(head_vis_value)))
+            while (
+                state.head_visibility
+                and state.head_visibility[0][0] < timestamp - 6.0
+            ):
+                state.head_visibility.popleft()
+        head_transitions = sum(
+            1 for (_, a), (_, b) in zip(
+                list(state.head_visibility)[:-1],
+                list(state.head_visibility)[1:],
+            ) if a != b
+        )
+
+        if body_angle is not None:
+            try:
+                state.body_angles.append((timestamp, float(body_angle)))
+            except (TypeError, ValueError):
+                pass
+            while state.body_angles and state.body_angles[0][0] < timestamp - 3.0:
+                state.body_angles.popleft()
+        angle_range = 0.0
+        if len(state.body_angles) >= 2:
+            angle_values = [angle for _, angle in state.body_angles]
+            angle_range = max(angle_values) - min(angle_values)
 
         land_factor = 1.0 if in_water else LAND_SCORE_MULTIPLIER
 
@@ -444,15 +552,16 @@ class RiskEngine:
             if state.pose_lost_since is None:
                 state.pose_lost_since = timestamp
             lost_for = timestamp - state.pose_lost_since
-            # Losing pose while still swimming is usually just MediaPipe
-            # failing on a splash; only count it when the person is not
-            # progressing through the water.
-            if (
-                lost_for >= 0.4
-                and speed_norm < 0.30
-                and horizontal_speed_norm < 0.22
+            # Losing pose while still swimming horizontally is usually just
+            # MediaPipe failing on a splash; count it when the person is not
+            # progressing horizontally through the water.
+            sinking_now = cues.get("sinking", 0.0) >= 0.35
+            if horizontal_speed_norm < 0.22 and (
+                (lost_for >= 0.4 and speed_norm < 0.30) or sinking_now
             ):
                 pose_lost = 0.62 * _smoothstep(lost_for, 0.4, 2.0) * land_factor
+                if sinking_now:
+                    pose_lost = max(pose_lost, 0.45 * land_factor)
                 cues["pose_lost"] = pose_lost
                 active_notes.append((
                     pose_lost,
@@ -500,9 +609,222 @@ class RiskEngine:
                 f"Asymmetric arm thrashing ({asymmetry:.1f}x)",
             ))
 
+        if (
+            in_water
+            and bool(pose.get("arm_raised", False))
+            and horizontal_speed_norm < 0.22
+        ):
+            cues["arm_raised"] = 0.32
+            active_notes.append((0.32, "Arm raised in water with no forward progress"))
+
+        # ------------------------------------------------------------------
+        # Extended pose cues (18-indicator coverage)
+        # ------------------------------------------------------------------
+        arm_motion = float(pose.get("arm_motion", 0.0) or 0.0)
+        arm_push_down = float(pose.get("arm_push_down", 0.0) or 0.0)
+        arm_flail = float(pose.get("arm_flail", 0.0) or 0.0)
+        leg_motion = float(pose.get("leg_motion", 0.0) or 0.0)
+        leg_asymmetry = float(pose.get("leg_asymmetry", 1.0) or 1.0)
+        leg_coordination = float(pose.get("leg_coordination", 1.0) or 1.0)
+        face_visibility = float(pose.get("face_visibility", 0.0) or 0.0)
+        head_pitch = float(pose.get("head_pitch_deg", 0.0) or 0.0)
+        head_tilt_back = bool(pose.get("head_tilt_back", False))
+        mouth_at_water = bool(pose.get("mouth_at_water", False))
+        face_down = bool(pose.get("face_down", False))
+        low_progress = horizontal_speed_norm < 0.22
+        slow_enough = speed_norm < 0.45 or stationary_duration >= 1.0
+
+        if (
+            in_water
+            and horizontal_speed_norm < 0.15
+            and speed_norm >= 0.20
+            and stationary_duration < 3.0
+        ):
+            cue = 0.12 * _smoothstep(speed_norm, 0.20, 0.60)
+            cues["no_forward_progress"] = cue
+            active_notes.append((
+                cue, "Movement present but no forward progress"
+            ))
+
+        if in_water and mouth_at_water and horizontal_speed_norm < 0.32:
+            cue = 0.22 * (1.0 - _smoothstep(horizontal_speed_norm, 0.18, 0.45))
+            cues["mouth_at_water"] = cue
+            active_notes.append((
+                cue, "Mouth/nose at water level (face landmarks submerged)"
+            ))
+
+        if in_water and head_tilt_back and low_progress:
+            cue = 0.14 * _smoothstep(head_pitch, 10.0, 45.0)
+            cues["head_tilt_back"] = cue
+            active_notes.append((cue, "Head tilted backward while in water"))
+
+        if in_water and face_down and slow_enough and low_progress:
+            cue = 0.26 * (1.0 - _smoothstep(horizontal_speed_norm, 0.10, 0.30))
+            cues["face_down"] = cue
+            active_notes.append((cue, "Face-down posture with little progress"))
+
+        if in_water and body_angle is not None:
+            try:
+                upright = abs(float(body_angle)) >= 60.0
+            except (TypeError, ValueError):
+                upright = False
+            if upright and low_progress and speed_norm < 0.45:
+                cue = 0.16 * _smoothstep(abs(float(body_angle)), 60.0, 90.0)
+                cues["vertical_posture"] = cue
+                active_notes.append((
+                    cue, "Upright/vertical body position with little progress"
+                ))
+
+        if in_water and arm_motion >= 0.10 and low_progress and speed_norm < 0.45:
+            cue = (
+                0.18
+                * _smoothstep(arm_motion, 0.10, 0.60)
+                * (1.0 - _smoothstep(horizontal_speed_norm, 0.05, 0.22))
+            )
+            cues["weak_strokes"] = cue
+            active_notes.append((
+                cue, "Arm movement without effective forward progress"
+            ))
+
+        if in_water and arm_push_down >= 0.12 and low_progress:
+            cue = 0.16 * _smoothstep(arm_push_down, 0.12, 0.80)
+            cues["arm_push_down"] = cue
+            active_notes.append((cue, "Pushing/grabbing downward at the water"))
+
+        if in_water and arm_flail >= 0.25 and low_progress:
+            cue = 0.20 * _smoothstep(arm_flail, 0.25, 1.0)
+            cues["arm_flail"] = cue
+            active_notes.append((cue, "Uncontrolled/reversing arm movements"))
+
+        if (
+            in_water
+            and leg_motion >= 0.06
+            and low_progress
+            and (leg_asymmetry >= 1.8 or leg_coordination < 0.55)
+        ):
+            cue = 0.18 * max(
+                _smoothstep(leg_asymmetry, 1.8, 4.0),
+                1.0 - leg_coordination,
+            )
+            cues["leg_uncoordinated"] = cue
+            active_notes.append((
+                cue,
+                f"Uncoordinated leg movement "
+                f"(asymmetry {leg_asymmetry:.1f}x, coordination {leg_coordination:.2f})",
+            ))
+
+        if (
+            in_water
+            and head_transitions >= 2
+            and low_progress
+            and (
+                bob_cycles >= 2
+                or "bobbing" in cues
+                or head_below
+                or not head_visible
+            )
+        ):
+            cue = (
+                0.30
+                * _smoothstep(head_transitions, 2.0, 5.0)
+                * (1.0 - _smoothstep(horizontal_speed_norm, 0.10, 0.35))
+            )
+            cues["submerge_resurface"] = cue
+            active_notes.append((
+                cue,
+                f"Repeated head submerging/resurfacing ({head_transitions} transitions)",
+            ))
+
+        if (
+            in_water
+            and speed_drop >= 0.25
+            and speed_norm < 0.18
+            and stationary_duration >= 0.5
+        ):
+            cue = 0.26 * _smoothstep(speed_drop, 0.25, 0.80)
+            cues["movement_stop"] = cue
+            active_notes.append((
+                cue, "Sudden loss of purposeful movement in water"
+            ))
+
+        if in_water and body_angle is not None and low_progress:
+            try:
+                angle_now = abs(float(body_angle))
+            except (TypeError, ValueError):
+                angle_now = 90.0
+            unusual = 25.0 <= angle_now <= 65.0
+            if unusual and (not head_visible or head_below or vis_frac < 0.50):
+                cue = 0.16
+                cues["unusual_posture"] = cue
+                active_notes.append((
+                    cue, "Unusual tilted/limp body posture in water"
+                ))
+
+        if (
+            in_water
+            and 0.06 <= speed_norm <= 0.60
+            and straightness < 0.40
+            and horizontal_speed_norm >= 0.02
+            and "struggle" not in cues
+            and "sinking" not in cues
+        ):
+            cue = (
+                0.16
+                * _smoothstep(speed_norm, 0.06, 0.25)
+                * (1.0 - _smoothstep(straightness, 0.10, 0.40))
+            )
+            cues["uncontrolled_drift"] = cue
+            active_notes.append((cue, "Uncontrolled drifting / wandering path"))
+
+        if in_water and angle_range >= 18.0 and low_progress:
+            cue = 0.16 * _smoothstep(angle_range, 18.0, 45.0)
+            cues["balance_loss"] = cue
+            active_notes.append((
+                cue, f"Body angle unstable ({angle_range:.0f} deg range)"
+            ))
+
+        if (
+            in_water
+            and bool(pose.get("arm_raised", False))
+            and (arm_flail >= 0.25 or arm_motion >= 0.40)
+            and low_progress
+        ):
+            cue = 0.18 * max(
+                _smoothstep(arm_flail, 0.25, 1.0),
+                _smoothstep(arm_motion, 0.40, 1.20),
+            )
+            cues["distress_gesture"] = cue
+            active_notes.append((cue, "Visible distress gesture (raised/flailing arms)"))
+
         if sudden_movement and in_water:
             cues["sudden_movement"] = 0.18
             active_notes.append((0.18, "Sudden abnormal movement"))
+
+        # Optional appearance classifier.  Kept below the "critical" cues so
+        # a confident-looking crop alone cannot escalate to DROWNING; the
+        # temporal EMA and the motion/pose cues still have the final say.
+        if appearance_prob is not None and in_water:
+            appearance_cue = float(appearance_weight) * _smoothstep(
+                float(appearance_prob), 0.55, 0.90
+            )
+            if appearance_cue >= 0.02:
+                cues["appearance_drowning"] = appearance_cue
+                active_notes.append(
+                    (appearance_cue, "Appearance model suggests distress")
+                )
+
+        # Optional drowningpackage temporal GRU + rule classifier.
+        if temporal_prob is not None and in_water:
+            temporal_cue = float(temporal_weight) * _smoothstep(
+                float(temporal_prob), 0.35, 0.85
+            )
+            if temporal_cue >= 0.04:
+                cues["drowning_package"] = temporal_cue
+                label_text = temporal_label or "distress"
+                active_notes.append((
+                    temporal_cue,
+                    f"Temporal behavior ({label_text}: {float(temporal_prob):.0%})",
+                ))
 
         # ---------------- combine ----------------
         raw_score = _noisy_or(list(cues.values()))
@@ -524,14 +846,37 @@ class RiskEngine:
             "pose_lost": 1.0 if "pose_lost" in cues else 0.0,
             "arm_asymmetry": float(asymmetry),
             "body_horizontal": 1.0 if body_horizontal else 0.0,
+            "arm_motion": arm_motion,
+            "arm_push_down": arm_push_down,
+            "arm_flail": arm_flail,
+            "leg_motion": leg_motion,
+            "leg_asymmetry": leg_asymmetry,
+            "leg_coordination": leg_coordination,
+            "face_visibility": face_visibility,
+            "head_pitch_deg": head_pitch,
+            "head_tilt_back": 1.0 if head_tilt_back else 0.0,
+            "mouth_at_water": 1.0 if mouth_at_water else 0.0,
+            "face_down": 1.0 if face_down else 0.0,
+            "speed_drop": speed_drop,
+            "head_transitions": float(head_transitions),
+            "angle_range_deg": angle_range,
             "ema_score": float(state.ema),
+            "appearance_prob": (
+                float(appearance_prob) if appearance_prob is not None else -1.0
+            ),
+            "temporal_prob": (
+                float(temporal_prob) if temporal_prob is not None else -1.0
+            ),
         }
         if self._model is not None:
             try:
                 names = self._model_features or list(FEATURE_ORDER)
                 vector = np.asarray([[features.get(n, 0.0) for n in names]])
                 proba = float(self._model.predict_proba(vector)[0][1])
-                raw_score = 0.60 * raw_score + 0.40 * proba
+                blended = 0.60 * raw_score + 0.40 * proba
+                if raw_score >= 0.55 and proba < raw_score:
+                    blended = max(0.85 * raw_score, blended)
+                raw_score = blended
                 cues["learned_model"] = proba
             except Exception:
                 pass
@@ -544,7 +889,7 @@ class RiskEngine:
         state.ema = alpha * raw_score + (1.0 - alpha) * state.ema
 
         critical_names = ("inactivity", "head_submerged", "head_below",
-                          "sinking", "pose_lost")
+                          "sinking", "pose_lost", "drowning_package")
         critical_cues = sum(
             1 for name in critical_names if cues.get(name, 0.0) >= 0.45
         )
@@ -555,13 +900,15 @@ class RiskEngine:
         high_evidence = (
             cues.get("inactivity", 0.0) >= 0.40
             or cues.get("head_submerged", 0.0) >= 0.45
+            or cues.get("sinking", 0.0) >= 0.50
+            or cues.get("drowning_package", 0.0) >= 0.55
             or (
-                cues.get("sinking", 0.0) >= 0.45
-                and stationary_duration >= 1.0
+                cues.get("sinking", 0.0) >= 0.40
+                and (stationary_duration >= 1.0 or cues.get("pose_lost", 0.0) >= 0.35)
             )
             or (
                 cues.get("pose_lost", 0.0) >= 0.45
-                and stationary_duration >= 1.0
+                and (stationary_duration >= 1.0 or cues.get("sinking", 0.0) >= 0.30)
             )
         )
 

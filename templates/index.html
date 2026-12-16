@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Drowning Detection System — AI-Powered Aquatic Safety</title>
+  <title>OceanGuard AI — AI-Powered Aquatic Safety</title>
   <meta name="description" content="AI-powered drowning detection for beaches and pools using D-FINE object detection and MediaPipe pose estimation. Upload CCTV or sonar footage for instant analysis.">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌊</text></svg>">
@@ -22,11 +22,12 @@
 <nav class="navbar" role="navigation" aria-label="Main navigation">
   <a href="/" class="navbar-brand">
     <div class="brand-icon" aria-hidden="true">🌊</div>
-    Aqua<span class="brand-dot">Guard</span> AI
+    Ocean<span class="brand-dot">Guard</span> AI
   </a>
   <ul class="navbar-links">
     <li><a href="/">Upload</a></li>
-    <li><a href="/stream">Live Stream</a></li>
+    <li><a href="/stream">Live Streams</a></li>
+    <li><a href="/locations">Camera Map</a></li>
     <li><a href="#how-it-works">How it works</a></li>
     <li><a href="/stream" class="btn-nav">📡 Go Live</a></li>
   </ul>
@@ -83,11 +84,119 @@
   </div>
 </header>
 
+{% macro upload_card(role, icon, title, subtitle, note, button_icon, button_text) %}
+<div class="glass-card upload-card profile-{{ role }}">
+  <div class="upload-card-header">
+    <span class="upload-card-icon" aria-hidden="true">{{ icon }}</span>
+    <div>
+      <h2>{{ title }}</h2>
+      <p>{{ subtitle }}</p>
+    </div>
+  </div>
+
+  <form
+    id="{{ role }}-upload-form"
+    class="upload-form"
+    action="/upload"
+    method="POST"
+    enctype="multipart/form-data"
+    data-camera-role="{{ role }}"
+  >
+    <input type="hidden" name="camera_role" value="{{ role }}">
+
+    <div
+      class="upload-zone"
+      data-upload-zone
+      role="button"
+      tabindex="0"
+      aria-label="Click or drag and drop a {{ title }} video or image file here"
+    >
+      <input
+        type="file"
+        class="file-input"
+        name="file"
+        accept="image/jpeg,image/png,video/mp4,video/avi,video/quicktime,video/x-matroska"
+        required
+        aria-label="Upload {{ title }} file"
+      >
+
+      <div class="upload-icon-wrap" aria-hidden="true">📂</div>
+
+      <h3>Drop {{ title }} footage here</h3>
+      <p>
+        <span class="accent">Click to browse</span> or drag &amp; drop a file
+      </p>
+      <p>
+        Supports: MP4, AVI, MOV, MKV, JPG, PNG &middot;
+        Max {{ max_upload_mb | default(500) }} MB
+      </p>
+    </div>
+
+    <div
+      class="file-selected-banner"
+      data-file-banner
+      role="status"
+      aria-live="polite"
+    >
+      <span aria-hidden="true">✅</span>
+      <span data-selected-file-name>File selected</span>
+    </div>
+
+    <div class="upload-options mt-md">
+      {% if role == 'shore' %}
+      <label class="option-toggle">
+        <input type="checkbox" name="force_underwater" value="1">
+        🌊 Force underwater mode
+      </label>
+      {% endif %}
+      <label class="option-toggle">
+        Sampling:
+        <select name="sample_fps" aria-label="Frame sampling rate">
+          <option value="1">1 FPS (fastest)</option>
+          <option value="2" selected>2 FPS (balanced)</option>
+          <option value="4">4 FPS (detailed)</option>
+        </select>
+      </label>
+    </div>
+
+    <p class="upload-card-note">{{ note }}</p>
+
+    <div
+      class="progress-container"
+      data-progress
+      role="progressbar"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow="0"
+    >
+      <div class="progress-label">
+        <span data-progress-text>Uploading…</span>
+        <span data-progress-pct>0%</span>
+      </div>
+      <div class="progress-bar-track">
+        <div class="progress-bar-fill" data-progress-fill style="width:0%"></div>
+      </div>
+    </div>
+
+    <button type="submit" class="btn-primary" data-submit-btn>
+      <span aria-hidden="true">{{ button_icon }}</span>
+      {{ button_text }}
+    </button>
+  </form>
+</div>
+{% endmacro %}
+
 <!-- ============================================================
-     UPLOAD SECTION
+     UPLOAD SECTIONS — one card per camera type
      ============================================================ -->
 <main>
-  <section class="upload-section container-narrow" aria-labelledby="upload-heading">
+  <section class="upload-section container" aria-labelledby="upload-heading">
+    <h2 class="section-title" id="upload-heading">
+      Choose a <span class="accent">camera type</span>
+    </h2>
+    <p class="section-subtitle">
+      Sea-shore and pole-camera videos use separate upload cards and pipelines.
+    </p>
 
     <!-- Flash messages -->
     {% with messages = get_flashed_messages() %}
@@ -103,100 +212,28 @@
       {% endif %}
     {% endwith %}
 
-    <div class="glass-card upload-card">
-      <form
-        id="upload-form"
-        action="/upload"
-        method="POST"
-        enctype="multipart/form-data"
-        aria-labelledby="upload-heading"
-      >
+    <div class="upload-profiles-grid">
+      {{ upload_card(
+        "shore",
+        "🏖️",
+        "Sea Shore",
+        "Drowning risk analysis",
+        "Full drowning pipeline: pose + temporal behaviour + super-resolution.
+         Geofence is off for sea-shore videos.",
+        "🌊",
+        "Analyse Shore Video"
+      ) }}
 
-        <!-- Drop Zone -->
-        <div
-          class="upload-zone"
-          id="upload-zone"
-          role="button"
-          tabindex="0"
-          aria-label="Click or drag and drop a video or image file here"
-        >
-          <input
-            type="file"
-            id="file-input"
-            name="file"
-            accept="image/jpeg,image/png,video/mp4,video/avi,video/quicktime,video/x-matroska"
-            required
-            aria-label="Upload file"
-          >
-
-          <div class="upload-icon-wrap" aria-hidden="true">📂</div>
-
-          <h2 id="upload-heading">Drop your footage here</h2>
-          <p>
-            <span class="accent">Click to browse</span> or drag & drop a file
-          </p>
-          <p>Supports: MP4, AVI, MOV, MKV, JPG, PNG &middot; Max 500 MB</p>
-        </div>
-
-        <!-- File selected banner -->
-        <div
-          class="file-selected-banner"
-          id="file-selected-banner"
-          role="status"
-          aria-live="polite"
-        >
-          <span aria-hidden="true">✅</span>
-          <span id="selected-file-name">File selected</span>
-        </div>
-
-        <!-- Options -->
-        <div class="upload-options mt-md">
-          <label class="option-toggle">
-            <input type="checkbox" id="opt-underwater" name="force_underwater" value="1">
-            🌊 Force underwater mode
-          </label>
-          <label class="option-toggle">
-            <input type="checkbox" id="opt-enhance" name="enhance" value="1" checked>
-            ✨ Enable contrast enhancement
-          </label>
-          <label class="option-toggle">
-            Sampling:
-            <select name="sample_fps" id="opt-sample-fps" aria-label="Frame sampling rate">
-              <option value="1">1 FPS (fastest)</option>
-              <option value="2" selected>2 FPS (balanced)</option>
-              <option value="4">4 FPS (detailed)</option>
-            </select>
-          </label>
-        </div>
-
-        <!-- Progress bar -->
-        <div
-          class="progress-container"
-          id="progress-container"
-          role="progressbar"
-          aria-valuemin="0"
-          aria-valuemax="100"
-          aria-valuenow="0"
-        >
-          <div class="progress-label">
-            <span id="progress-text">Uploading…</span>
-            <span id="progress-pct">0%</span>
-          </div>
-          <div class="progress-bar-track">
-            <div class="progress-bar-fill" id="progress-fill" style="width:0%"></div>
-          </div>
-        </div>
-
-        <button
-          type="submit"
-          class="btn-primary"
-          id="submit-btn"
-        >
-          <span aria-hidden="true">🔍</span>
-          Analyse for Drowning Risk
-        </button>
-
-      </form>
+      {{ upload_card(
+        "pole",
+        "📷",
+        "Pole Camera",
+        "Geofence crossing detection",
+        "High-resolution small/far-person detection with a 5-hit crossing gate.
+         Pose, behaviour, super-resolution, and drowning risk are off.",
+        "🚧",
+        "Detect Pole Crossings"
+      ) }}
     </div>
   </section>
 
@@ -209,7 +246,7 @@
     aria-labelledby="how-it-works-heading"
   >
     <h2 class="section-title" id="how-it-works-heading">
-      How <span class="accent">AquaGuard AI</span> Works
+      How <span class="accent">OceanGuard AI</span> Works
     </h2>
 
     <div class="info-grid">
@@ -273,7 +310,7 @@
      FOOTER
      ============================================================ -->
 <footer role="contentinfo">
-  <span>🌊 AquaGuard AI — Drowning Detection System</span>
+  <span>🌊 OceanGuard AI — Drowning Detection System</span>
   <span>Powered by D-FINE · MediaPipe · Flask</span>
 </footer>
 

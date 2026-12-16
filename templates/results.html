@@ -3,9 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Detection Results — AquaGuard AI</title>
+  <title>Detection Results — OceanGuard AI</title>
   <meta name="description" content="Drowning detection analysis results with risk levels, alert log, and processed video.">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/maplibre/maplibre-gl.css') }}">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌊</text></svg>">
 </head>
 <body>
@@ -21,11 +22,12 @@
 <nav class="navbar" role="navigation" aria-label="Main navigation">
   <a href="/" class="navbar-brand">
     <div class="brand-icon" aria-hidden="true">🌊</div>
-    Aqua<span class="brand-dot">Guard</span> AI
+    Ocean<span class="brand-dot">Guard</span> AI
   </a>
   <ul class="navbar-links">
     <li><a href="/">Upload</a></li>
-    <li><a href="/stream">Live Stream</a></li>
+    <li><a href="/stream">Live Streams</a></li>
+    <li><a href="/locations">Camera Map</a></li>
     <li><a href="/" class="btn-nav">⬆️ New Analysis</a></li>
   </ul>
 </nav>
@@ -46,8 +48,27 @@
       {% else %}
       &mdash; {{ width }}×{{ height }} pixels
       {% endif %}
+      <span class="profile-badge {{ camera_role }}">
+        {{ '📷' if camera_role == 'pole' else '🏖️' }}
+        {{ camera_role_label }}
+      </span>
+      {% if not processing and not error %}
+      <a href="{{ url_for('download_report', job_id=job_id) }}"
+         class="btn-primary btn-report">
+        ⬇️ Download PDF report
+      </a>
+      {% endif %}
     </p>
   </header>
+
+  {% if camera_role == 'pole' and not processing and not error %}
+  <div class="glass-card profile-note">
+    <strong>Pole camera profile:</strong> this run reports small/far-person
+    detection and confirmed geofence crossings. Pose, behaviour,
+    super-resolution, and drowning-risk scoring are disabled, so drowning
+    counts are not meaningful for this video.
+  </div>
+  {% endif %}
 
   {% if error %}
   <section class="glass-card" style="padding: var(--space-lg); border-left: 4px solid #ef4444; margin-bottom: var(--space-lg)">
@@ -68,8 +89,13 @@
       <div id="processing-bar" style="height:100%; width:2%; background:linear-gradient(90deg,#22c55e,#38bdf8); transition:width .3s ease"></div>
     </div>
     <p class="mt-sm" style="color: var(--clr-text-muted); font-size:0.85rem">
+      {% if camera_role == 'pole' %}
+      This page updates automatically. High-resolution D-FINE detection and
+      consecutive-hit crossing confirmation are running.
+      {% else %}
       This page updates automatically. D-FINE detection, pose analysis and
       temporal risk scoring are running.
+      {% endif %}
     </p>
   </section>
   <script>
@@ -110,6 +136,46 @@
     aria-label="Detection statistics"
   >
 
+    {% if camera_role == 'pole' %}
+
+    <div class="glass-card stat-card stat-geofence">
+      <span class="stat-label">Geofence Crossings</span>
+      <span class="stat-value">{{ geofence_alert_count | default(0) }}</span>
+      <span class="stat-sub">confirmed track events</span>
+    </div>
+
+    <div class="glass-card stat-card stat-geofence">
+      <span class="stat-label">Breached Tracks</span>
+      <span class="stat-value">{{ geofence_count | default(0) }}</span>
+      <span class="stat-sub">inside danger zone</span>
+    </div>
+
+    <div class="glass-card stat-card stat-info">
+      <span class="stat-label">People Tracked</span>
+      <span class="stat-value">{{ stats.unique_tracks | default(0) }}</span>
+      <span class="stat-sub">{{ stats.total_detections | default(0) }} detections</span>
+    </div>
+
+    <div class="glass-card stat-card stat-info">
+      <span class="stat-label">Frames Processed</span>
+      <span class="stat-value">{{ processed_count | default(0) }}</span>
+      <span class="stat-sub">@ {{ output_fps }} FPS</span>
+    </div>
+
+    <div class="glass-card stat-card stat-info">
+      <span class="stat-label">Camera Profile</span>
+      <span class="stat-value" style="font-size:1.1rem; margin-top:4px">Pole</span>
+      <span class="stat-sub">geofence-only</span>
+    </div>
+
+    <div class="glass-card stat-card stat-info">
+      <span class="stat-label">Confidence</span>
+      <span class="stat-value">{{ conf_threshold | default('0.25') }}</span>
+      <span class="stat-sub">fixed threshold</span>
+    </div>
+
+    {% else %}
+
     <div class="glass-card stat-card stat-drowning">
       <span class="stat-label">Drowning Events</span>
       <span class="stat-value">{{ drowning_count | default(0) }}</span>
@@ -120,12 +186,6 @@
       <span class="stat-label">Distress Events</span>
       <span class="stat-value">{{ distress_count | default(0) }}</span>
       <span class="stat-sub">needs attention</span>
-    </div>
-
-    <div class="glass-card stat-card stat-normal">
-      <span class="stat-label">Normal</span>
-      <span class="stat-value">{{ normal_count | default(0) }}</span>
-      <span class="stat-sub">safe swimmers</span>
     </div>
 
     <div class="glass-card stat-card stat-info">
@@ -142,14 +202,153 @@
       <span class="stat-sub">{{ conf_threshold | default('0.40') }} confidence threshold</span>
     </div>
 
-    <div class="glass-card stat-card stat-geofence">
-      <span class="stat-label">Geofence Breaches</span>
-      <span class="stat-value">{{ geofence_count | default(0) }}</span>
-      <span class="stat-sub">rip-current risk</span>
+    <div class="glass-card stat-card stat-info">
+      <span class="stat-label">Camera Profile</span>
+      <span class="stat-value" style="font-size:1.1rem; margin-top:4px">Shore</span>
+      <span class="stat-sub">drowning risk only</span>
     </div>
+
+    {% endif %}
 
   </section>
   {% endif %}
+
+
+  <!-- ============================================================
+       FLAGGED PEOPLE — DISTRESS / DROWNING SNAPSHOTS
+       ============================================================ -->
+  {% if camera_role != 'pole' %}
+  <section class="risk-people-section" aria-labelledby="risk-people-heading">
+    <div class="risk-people-heading-row">
+      <div>
+        <span class="live-stream-kicker">Captured from the processed footage</span>
+        <h2 id="risk-people-heading" class="section-title">
+          Distress &amp; Drowning People
+        </h2>
+      </div>
+      {% if risk_people %}
+      <span class="risk-people-count">
+        {{ risk_people|length }} flagged person{{ 's' if risk_people|length != 1 }}
+      </span>
+      {% endif %}
+    </div>
+
+    {% if risk_people %}
+    <div class="risk-people-grid">
+      {% for person in risk_people %}
+      <article class="glass-card risk-person-card risk-person-{{ person.risk_level|lower }}">
+        <div class="risk-person-photo-wrap">
+          {% if person.snapshot_name %}
+          <img
+            src="{{ url_for('output_file', filename=person.snapshot_name) }}"
+            alt="{{ person.risk_level }} person, track {{ person.track_id }}"
+            loading="lazy"
+          >
+          {% else %}
+          <div class="risk-person-placeholder">
+            <span aria-hidden="true">👤</span>
+            Snapshot unavailable
+          </div>
+          {% endif %}
+          <span class="risk-badge {{ person.risk_level|lower }}">
+            {% if person.risk_level == 'DROWNING' %}🚨{% else %}⚠️{% endif %}
+            {{ person.risk_level }}
+          </span>
+        </div>
+        <div class="risk-person-meta">
+          <strong>Track #{{ person.track_id }}</strong>
+          <span>
+            {{ (person.timestamp | default(0)) | round(1) }}s
+            &middot; {{ ((person.confidence | default(0)) * 100) | round(0) | int }}%
+          </span>
+          {% if person.frame_position %}
+          <span class="frame-position-badge">🧭 {{ person.frame_position }}</span>
+          {% endif %}
+          {% if person.reasons %}
+          <p>{{ person.reasons }}</p>
+          {% endif %}
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="glass-card risk-people-empty">
+      <div class="empty-icon" aria-hidden="true">✅</div>
+      <p><strong>No distress or drowning people were detected.</strong></p>
+      <p>No person was flagged as distressed or drowning in this footage.</p>
+    </div>
+    {% endif %}
+  </section>
+  {% endif %}
+
+
+  <!-- ============================================================
+       EVENT MAP — CAMERA + APPROXIMATE PERSON LOCATIONS
+       ============================================================ -->
+  <section class="glass-card result-map-card" aria-labelledby="event-map-heading">
+    <div class="map-card-header">
+      <div>
+        <span class="live-stream-kicker">Geographic review</span>
+        <h2 id="event-map-heading" class="section-title">Event Map</h2>
+      </div>
+      <a href="{{ url_for('locations_page') }}" class="btn-secondary btn-sm">
+        📍 Set camera location
+      </a>
+    </div>
+
+    {% if camera_location and camera_location.lat is not none and camera_location.lng is not none %}
+    <div class="result-map-shell">
+      <div id="result-map" class="result-map" role="application"
+           aria-label="Map showing the camera and detected people"></div>
+      <div class="map-toolbar" data-map-toolbar role="group"
+           aria-label="Map style controls">
+        <button type="button" class="map-tool-btn is-active"
+                data-map-style="streets" aria-pressed="true">🗺️ Streets</button>
+        <button type="button" class="map-tool-btn"
+                data-map-style="satellite" aria-pressed="false">🛰️ Satellite</button>
+        <button type="button" class="map-tool-btn"
+                data-map-3d aria-pressed="false">⛰️ 3D</button>
+        <button type="button" class="map-tool-btn" data-map-reset
+                title="Fit the camera and events in view">⟲ Reset view</button>
+      </div>
+      <p class="map-load-status" data-map-load-status aria-live="polite"></p>
+      <span class="map-offline-badge" data-map-offline-badge hidden>
+        📴 Offline map
+      </span>
+    </div>
+    <div class="map-legend" aria-label="Map legend">
+      <span><i class="map-dot camera"></i> Camera</span>
+      <span><i class="map-dot drowning"></i> Drowning</span>
+      <span><i class="map-dot distress"></i> Distress</span>
+      <span><i class="map-dot geofence"></i> Geofence</span>
+    </div>
+    {% if map_events %}
+    <p class="map-note">
+      Person pins are approximate: they use the saved camera heading/FOV
+      and the person's position in the footage. Use the map toolbar to switch
+      to satellite imagery or tilt into 3D. If you are offline, the map uses
+      the bundled coastline fallback.
+      <a href="{{ url_for('locations_page') }}">Adjust camera calibration</a>.
+    </p>
+    {% else %}
+    <p class="map-note">
+      No drowning, distress or geofence events to map for this run.
+    </p>
+    {% endif %}
+    {% else %}
+    <div class="map-empty">
+      <span class="empty-icon" aria-hidden="true">🗺️</span>
+      <p><strong>Camera location not set.</strong></p>
+      <p>
+        Set the shore and pole camera positions once; they are stored in
+        <code>configs/camera_locations.json</code> and retained for future runs.
+      </p>
+      <a href="{{ url_for('locations_page') }}" class="btn-primary">
+        📍 Open Camera Map
+      </a>
+    </div>
+    {% endif %}
+  </section>
 
 
   <!-- ============================================================
@@ -170,15 +369,32 @@
       </div>
 
       <div class="stats-row mt-md" aria-label="Image detection statistics">
+        {% if camera_role == 'pole' %}
+        <div class="glass-card stat-card stat-geofence">
+          <span class="stat-label">Geofence Breaches</span>
+          <span class="stat-value">{{ geofence_count | default(0) }}</span>
+          <span class="stat-sub">inside danger zone</span>
+        </div>
+        <div class="glass-card stat-card stat-info">
+          <span class="stat-label">People Detected</span>
+          <span class="stat-value">{{ stats.unique_tracks | default(0) }}</span>
+          <span class="stat-sub">in this frame</span>
+        </div>
+        <div class="glass-card stat-card stat-info">
+          <span class="stat-label">Camera Profile</span>
+          <span class="stat-value" style="font-size:1.1rem; margin-top:4px">Pole</span>
+          <span class="stat-sub">geofence-only</span>
+        </div>
+        <div class="glass-card stat-card stat-info">
+          <span class="stat-label">Confidence</span>
+          <span class="stat-value">{{ conf_threshold }}</span>
+          <span class="stat-sub">fixed threshold</span>
+        </div>
+        {% else %}
         <div class="glass-card stat-card stat-drowning">
           <span class="stat-label">Drowning / Distress</span>
           <span class="stat-value">{{ drowning_count | default(0) + distress_count | default(0) }}</span>
           <span class="stat-sub">people flagged</span>
-        </div>
-        <div class="glass-card stat-card stat-normal">
-          <span class="stat-label">Normal</span>
-          <span class="stat-value">{{ normal_count | default(0) }}</span>
-          <span class="stat-sub">safe</span>
         </div>
         <div class="glass-card stat-card stat-info">
           <span class="stat-label">People Detected</span>
@@ -192,6 +408,7 @@
           </span>
           <span class="stat-sub">{{ conf_threshold }} threshold</span>
         </div>
+        {% endif %}
       </div>
 
     {% else %}
@@ -212,42 +429,47 @@
           </video>
         </div>
 
-        <!-- Processed -->
-        <div class="glass-card video-panel">
-          <span class="video-panel-label">🔍 Processed — Drowning Detection Overlay</span>
-          {% if output_name %}
-            <video
-              id="processed-video"
-              controls
-              preload="metadata"
-              aria-label="Processed video with drowning detection overlay"
-            >
-              <source
-                src="{{ url_for('output_file', filename=output_name) }}"
-                type="video/mp4"
+        <!-- Processed (collapsed by default) -->
+        <details class="glass-card video-panel disclosure-panel">
+          <summary class="disclosure-summary">
+            <span class="disclosure-title">🔍 Processed video — detection overlay</span>
+            <span class="disclosure-hint">Open to review</span>
+          </summary>
+          <div class="disclosure-body">
+            {% if output_name %}
+              <video
+                id="processed-video"
+                controls
+                preload="metadata"
+                aria-label="Processed video with drowning detection overlay"
               >
-              Your browser does not support HTML5 video.
-            </video>
-          {% else %}
-            <div class="empty-state">
-              <div class="empty-icon" aria-hidden="true">⏳</div>
-              <p>Video is being processed…</p>
-            </div>
-          {% endif %}
-        </div>
+                <source
+                  src="{{ url_for('output_file', filename=output_name) }}"
+                  type="video/mp4"
+                >
+                Your browser does not support HTML5 video.
+              </video>
+            {% else %}
+              <div class="empty-state">
+                <div class="empty-icon" aria-hidden="true">⏳</div>
+                <p>Video is being processed…</p>
+              </div>
+            {% endif %}
+
+            {% if preview_name %}
+              <div class="processed-preview">
+                <span class="video-panel-label">🖼️ First Processed Frame</span>
+                <img
+                  src="{{ url_for('output_file', filename=preview_name) }}"
+                  alt="First processed frame with detection overlay"
+                  loading="lazy"
+                >
+              </div>
+            {% endif %}
+          </div>
+        </details>
 
       </div>
-
-      {% if preview_name %}
-        <div class="glass-card video-panel mt-md">
-          <span class="video-panel-label">🖼️ First Processed Frame</span>
-          <img
-            src="{{ url_for('output_file', filename=preview_name) }}"
-            alt="First processed frame with detection overlay"
-            loading="lazy"
-          >
-        </div>
-      {% endif %}
 
     {% endif %}
 
@@ -355,21 +577,22 @@
        TRACK SUMMARY
        ============================================================ -->
   {% if tracks %}
-  <section class="glass-card mt-md" aria-labelledby="track-heading">
-    <div style="padding: var(--space-md) var(--space-lg) var(--space-sm)">
-      <h2 id="track-heading" class="section-title" style="margin-bottom:0">
-        👥 Track Summary
-        <span style="font-size:0.9rem; font-weight:500; color: var(--clr-text-muted); margin-left:0.5rem">
-          ({{ tracks|length }} tracked {{ 'person' if tracks|length == 1 else 'people' }})
-        </span>
-      </h2>
-    </div>
-    <div class="alert-table-wrap">
+  <details class="glass-card mt-md disclosure-panel">
+    <summary class="disclosure-summary">
+      <span class="disclosure-title">👥 Track Summary</span>
+      <span class="disclosure-hint">
+        {{ tracks|length }} tracked {{ 'person' if tracks|length == 1 else 'people' }}
+        &middot; open to review
+      </span>
+    </summary>
+    <div class="disclosure-body">
+      <div class="alert-table-wrap">
       <table class="alert-table" role="table" aria-label="Per-person risk summary">
         <thead>
           <tr>
             <th scope="col">Track</th>
             <th scope="col">Max Risk</th>
+            <th scope="col">Drowning Prob.</th>
             <th scope="col">In Water</th>
             <th scope="col">Geofence</th>
             <th scope="col">First Seen</th>
@@ -387,6 +610,7 @@
                 {{ track.max_risk }}
               </span>
             </td>
+            <td>{{ ((track.max_score | default(0)) * 100) | round(1) }}%</td>
             <td>{{ '🌊 Yes' if track.in_water else '🏖️ No' }}</td>
             <td>{{ '🚧 Breached' if track.geofence else '—' }}</td>
             <td>{{ track.first_seen }}s</td>
@@ -398,8 +622,9 @@
           {% endfor %}
         </tbody>
       </table>
+      </div>
     </div>
-  </section>
+  </details>
   {% endif %}
 
   <!-- ============================================================
@@ -445,10 +670,14 @@
      FOOTER
      ============================================================ -->
 <footer role="contentinfo">
-  <span>🌊 AquaGuard AI — Drowning Detection System</span>
+  <span>🌊 OceanGuard AI — Drowning Detection System</span>
   <span>Powered by D-FINE · MediaPipe · Flask</span>
 </footer>
 
+<script src="{{ url_for('static', filename='vendor/maplibre/maplibre-gl.js') }}"></script>
+<script>
+  window.OCEANGUARD_RESULT_MAP = {{ map_data | tojson }};
+</script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>
 </html>

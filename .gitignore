@@ -43,19 +43,38 @@ venv.bak/
 .DS_Store
 Thumbs.db
 
-# Large Model weights & Checkpoints (keep code, exclude bulky binary weights)
+# Python tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+.ipynb_checkpoints/
+
+# Large model weights & checkpoints (keep code, exclude bulky binary weights)
 *.pth
 *.pt
 *.onnx
 *.onnx.data
 *.task
+*.safetensors
+*.ckpt
+*.h5
+*.tflite
 models/*.pth
 models/*.pt
 models/*.onnx
 models/*.onnx.data
 models/*.task
-# Keep the learned risk model pickle if desired, or exclude raw dumps:
-# models/risk_model.pkl
+# models/risk_model.pkl is small and intentionally tracked.
+
+# Training datasets (images/annotations), not runtime assets
+models/pose/
+
+# Runtime camera calibration: local coordinates, created by the app on save
+configs/camera_locations.json
 
 # Datasets and raw archives
 datasets/
@@ -71,15 +90,23 @@ outputs/*
 !outputs/.gitkeep
 runs/
 
-# Large test videos (keep directory structure if needed)
-test_images/*.mp4
-test_images/*.webm
-test_images/*.avi
-test_images/*.mov
-test_images/*.mkv
+# Large test / demo videos (all directories)
+*.mp4
+*.webm
+*.avi
+*.mov
+*.mkv
 
-# Temporary files & logs
+# Local screenshots and demo captures (not referenced by docs)
+/img/
+
+# Temporary files, logs, secrets
 *.log
 *.tmp
 temp/
 scratch/
+.env
+.env.*
+*.env
+*.bak
+node_modules/

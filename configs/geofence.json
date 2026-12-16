@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "dynamic_water_mode": true,
   "dynamic_water_threshold": 0.30,
   "water_offset_ratio": 0.025,

@@ -1,4 +1,4 @@
-# AquaGuard AI — runtime dependencies
+# OceanGuard AI — runtime dependencies
 # ==================================
 # Python 3.10+ recommended (developed on 3.12).
 #
@@ -14,6 +14,8 @@
 numpy>=1.26,<3
 opencv-python>=4.9,<6
 onnxruntime>=1.17,<2
+torch>=2.2
+transformers>=4.52
 mediapipe>=0.10.14
 flask>=3.0,<4
 werkzeug>=3.0,<4
@@ -21,9 +23,9 @@ pyyaml>=6.0
 scikit-learn>=1.3,<2
 scipy>=1.10,<2
 pillow>=10.0
+reportlab>=4.0,<6
 
 # Optional extras used by the dataset tools (uncomment as needed):
-# torch>=2.2
 # torchvision>=0.17
 # onnx>=1.16
 # onnxsim>=0.4.36

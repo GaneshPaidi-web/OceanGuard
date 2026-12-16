@@ -30,7 +30,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Deque, Dict, List, Optional, Tuple
 
 import cv2
@@ -50,12 +50,26 @@ try:
 except ImportError:  # pragma: no cover
     _RISK_ENGINE_AVAILABLE = False
 
+try:
+    from behavior_classifier import BehaviorClassifier
+    _BEHAVIOR_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    _BEHAVIOR_AVAILABLE = False
+
+try:
+    from drowning_package import DrowningPackageClassifier, DrowningPackageResult
+    _DROWNING_PACKAGE_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    _DROWNING_PACKAGE_AVAILABLE = False
+
 
 # --------------------------------------------------
 # LANDMARK INDICES (MediaPipe Pose, 33 landmarks)
 # --------------------------------------------------
 
 LM_NOSE = 0
+LM_LEFT_EYE = 2
+LM_RIGHT_EYE = 5
 LM_LEFT_EAR = 7
 LM_RIGHT_EAR = 8
 LM_LEFT_SHOULDER = 11
@@ -92,9 +106,30 @@ class PoseFeatures:
     head_below_hip: bool = False
     head_visible: bool = True
     arm_asymmetry: float = 0.0
+    arm_raised: bool = False
     shoulder_width: float = 0.0
     timestamp: float = 0.0
     landmarks: Optional[List[dict]] = None
+
+    # Head / face geometry
+    face_visibility: float = 0.0
+    nose_visible: bool = False
+    eyes_visible: bool = False
+    ears_visible: bool = False
+    head_pitch_deg: float = 0.0
+    head_tilt_back: bool = False
+    mouth_at_water: bool = False
+    face_down: bool = False
+
+    # Arm dynamics
+    arm_motion: float = 0.0
+    arm_push_down: float = 0.0
+    arm_flail: float = 0.0
+
+    # Leg dynamics
+    leg_motion: float = 0.0
+    leg_asymmetry: float = 0.0
+    leg_coordination: float = 1.0
 
     def as_dict(self) -> dict:
         return {
@@ -103,7 +138,22 @@ class PoseFeatures:
             "head_below_hip": self.head_below_hip,
             "head_visible": self.head_visible,
             "arm_asymmetry": self.arm_asymmetry,
+            "arm_raised": self.arm_raised,
             "shoulder_width": self.shoulder_width,
+            "face_visibility": self.face_visibility,
+            "nose_visible": self.nose_visible,
+            "eyes_visible": self.eyes_visible,
+            "ears_visible": self.ears_visible,
+            "head_pitch_deg": self.head_pitch_deg,
+            "head_tilt_back": self.head_tilt_back,
+            "mouth_at_water": self.mouth_at_water,
+            "face_down": self.face_down,
+            "arm_motion": self.arm_motion,
+            "arm_push_down": self.arm_push_down,
+            "arm_flail": self.arm_flail,
+            "leg_motion": self.leg_motion,
+            "leg_asymmetry": self.leg_asymmetry,
+            "leg_coordination": self.leg_coordination,
         }
 
 
@@ -122,6 +172,8 @@ class ClassificationResult:
     cues: Dict[str, float] = field(default_factory=dict)
     event: bool = False
     features: Dict[str, float] = field(default_factory=dict)
+    behavior_label: str = ""
+    temporal_score: Optional[float] = None
 
 
 # --------------------------------------------------
@@ -135,14 +187,21 @@ class PoseAnalyzer:
         self,
         model_path: str = "models/pose_landmarker_lite.task",
         min_detection_confidence: float = 0.30,
+        superres=None,
+        enabled: bool = True,
     ):
         self._model_path = model_path
+        self._superres = superres
+        self._enabled = bool(enabled)
         self._lock = threading.Lock()
         self._landmarker = None
         self._wrist_history: Dict[int, Deque[Tuple[float, Tuple[float, float], Tuple[float, float]]]] = {}
+        self._leg_history: Dict[int, Deque[Tuple]] = {}
         self._cache: Dict[int, PoseFeatures] = {}
         self._last_visibility: Dict[int, float] = {}
 
+        if not self._enabled:
+            return
         if _MEDIAPIPE_AVAILABLE:
             self._init_mediapipe(min_detection_confidence)
         else:
@@ -175,11 +234,13 @@ class PoseAnalyzer:
 
     def reset(self):
         self._wrist_history.clear()
+        self._leg_history.clear()
         self._cache.clear()
         self._last_visibility.clear()
 
     def forget_track(self, track_id: int):
         self._wrist_history.pop(track_id, None)
+        self._leg_history.pop(track_id, None)
         self._cache.pop(track_id, None)
         self._last_visibility.pop(track_id, None)
 
@@ -209,7 +270,13 @@ class PoseAnalyzer:
         )
 
         box_w, box_h = x2 - x1, y2 - y1
-        if box_w < MIN_POSE_BOX_WIDTH or box_h < MIN_POSE_BOX_HEIGHT:
+        min_w, min_h = MIN_POSE_BOX_WIDTH, MIN_POSE_BOX_HEIGHT
+        if self._superres is not None and self._superres.available:
+            # SR recovers detail from small crops, so allow smaller boxes
+            # through to MediaPipe than the default 44 px height.
+            min_h = max(16.0, float(getattr(self._superres, "min_box", 24.0)))
+            min_w = max(10.0, min_h * 0.5)
+        if box_w < min_w or box_h < min_h:
             return self._cached(track_id, timestamp, allow_cached)
 
         pad_x = int(box_w * 0.12)
@@ -222,6 +289,13 @@ class PoseAnalyzer:
         crop = frame_bgr[cy1:cy2, cx1:cx2]
         if crop.size == 0:
             return self._cached(track_id, timestamp, allow_cached)
+
+        # Optional box-focused super-resolution before pose inference.
+        # The gating keeps it to small/medium person crops only.
+        if self._superres is not None:
+            crop = self._superres.enhance(
+                crop, box_w=box_w, box_h=box_h
+            )
 
         # Upscale small crops; MediaPipe accuracy degrades badly below
         # roughly 200 px.
@@ -252,14 +326,19 @@ class PoseAnalyzer:
             features = self._cached(track_id, timestamp, allow_cached)
             if features is not None:
                 # Keep the old geometry but flag low visibility so the risk
-                # engine can recognise a "pose lost" event.
-                features = PoseFeatures(
+                # engine can recognise a "pose lost" event.  Preserve the new
+                # limb/face dynamics so a single failed pose frame does not
+                # erase an established bobbing/arm/leg signal.
+                features = replace(
+                    features,
                     visibility_fraction=0.0,
-                    body_angle_deg=features.body_angle_deg,
                     head_below_hip=False,
                     head_visible=False,
-                    arm_asymmetry=features.arm_asymmetry,
-                    shoulder_width=features.shoulder_width,
+                    nose_visible=False,
+                    eyes_visible=False,
+                    ears_visible=False,
+                    face_visibility=0.0,
+                    mouth_at_water=False,
                     timestamp=timestamp,
                 )
             return features
@@ -294,17 +373,9 @@ class PoseAnalyzer:
             return None
         if timestamp - cached.timestamp > POSE_CACHE_SECONDS:
             return None
-        # Return a copy with the new timestamp, preserving the geometry.
-        return PoseFeatures(
-            visibility_fraction=cached.visibility_fraction,
-            body_angle_deg=cached.body_angle_deg,
-            head_below_hip=cached.head_below_hip,
-            head_visible=cached.head_visible,
-            arm_asymmetry=cached.arm_asymmetry,
-            shoulder_width=cached.shoulder_width,
-            timestamp=timestamp,
-            landmarks=cached.landmarks,
-        )
+        # Return a copy with the new timestamp, preserving every geometric,
+        # face, arm and leg feature.
+        return replace(cached, timestamp=timestamp)
 
     # --------------------------------------------------
     # FEATURE EXTRACTION
@@ -331,6 +402,19 @@ class PoseAnalyzer:
             shoulder_width = math.dist((ls["x"], ls["y"]), (rs["x"], rs["y"]))
 
         asymmetry = self._update_wrist_history(track_id, landmarks, timestamp)
+        arm_raised = self._is_arm_raised(landmarks, shoulder_width)
+        arm_motion, arm_push_down, arm_flail = self._wrist_motion_features(
+            track_id, shoulder_width
+        )
+
+        self._update_leg_history(track_id, landmarks, timestamp)
+        leg_motion, leg_asymmetry, leg_coordination = self._leg_motion_features(
+            track_id, shoulder_width
+        )
+
+        face = self._face_features(
+            landmarks, angle if angle is not None else 90.0
+        )
 
         return PoseFeatures(
             visibility_fraction=vis_frac,
@@ -338,9 +422,260 @@ class PoseAnalyzer:
             head_below_hip=head_below,
             head_visible=head_visible,
             arm_asymmetry=asymmetry,
+            arm_raised=arm_raised,
             shoulder_width=shoulder_width,
             timestamp=timestamp,
+            face_visibility=face["face_visibility"],
+            nose_visible=face["nose_visible"],
+            eyes_visible=face["eyes_visible"],
+            ears_visible=face["ears_visible"],
+            head_pitch_deg=face["head_pitch_deg"],
+            head_tilt_back=face["head_tilt_back"],
+            mouth_at_water=face["mouth_at_water"],
+            face_down=face["face_down"],
+            arm_motion=arm_motion,
+            arm_push_down=arm_push_down,
+            arm_flail=arm_flail,
+            leg_motion=leg_motion,
+            leg_asymmetry=leg_asymmetry,
+            leg_coordination=leg_coordination,
         )
+
+    @staticmethod
+    def _lm_visible(landmarks: List[dict], idx: int) -> bool:
+        return (
+            len(landmarks) > idx
+            and landmarks[idx]["visibility"] >= VISIBILITY_MIN
+        )
+
+    @staticmethod
+    def _face_features(landmarks: List[dict], body_angle: float) -> dict:
+        """Head pitch, face visibility and face-down / mouth-at-water proxies."""
+        out = {
+            "face_visibility": 0.0,
+            "nose_visible": False,
+            "eyes_visible": False,
+            "ears_visible": False,
+            "head_pitch_deg": 0.0,
+            "head_tilt_back": False,
+            "mouth_at_water": False,
+            "face_down": False,
+        }
+        if len(landmarks) <= LM_RIGHT_EAR:
+            return out
+
+        nose = landmarks[LM_NOSE]
+        nose_visible = nose["visibility"] >= VISIBILITY_MIN
+        eye_flags = [
+            PoseAnalyzer._lm_visible(landmarks, LM_LEFT_EYE),
+            PoseAnalyzer._lm_visible(landmarks, LM_RIGHT_EYE),
+        ]
+        ear_flags = [
+            PoseAnalyzer._lm_visible(landmarks, LM_LEFT_EAR),
+            PoseAnalyzer._lm_visible(landmarks, LM_RIGHT_EAR),
+        ]
+        face_flags = [nose_visible] + eye_flags + ear_flags
+        face_visibility = sum(1 for flag in face_flags if flag) / len(face_flags)
+        eyes_visible = any(eye_flags)
+        ears_visible = any(ear_flags)
+
+        out["face_visibility"] = float(face_visibility)
+        out["nose_visible"] = bool(nose_visible)
+        out["eyes_visible"] = bool(eyes_visible)
+        out["ears_visible"] = bool(ears_visible)
+
+        # Head pitch: positive means the nose has risen above the ear line
+        # (head tilted backwards, which is common when a drowning person
+        # fights to keep the mouth clear of the water).
+        if nose_visible and ears_visible:
+            ear_points = [
+                landmarks[idx] for idx, flag in zip(
+                    (LM_LEFT_EAR, LM_RIGHT_EAR), ear_flags
+                ) if flag
+            ]
+            mid_ear_x = sum(p["x"] for p in ear_points) / len(ear_points)
+            mid_ear_y = sum(p["y"] for p in ear_points) / len(ear_points)
+            dy = mid_ear_y - nose["y"]
+            dx = abs(nose["x"] - mid_ear_x)
+            pitch = math.degrees(math.atan2(dy, max(1.0, dx)))
+            pitch = max(-90.0, min(90.0, pitch))
+            out["head_pitch_deg"] = float(pitch)
+            out["head_tilt_back"] = bool(
+                pitch >= 10.0 and face_visibility >= 0.30
+            )
+
+        # MediaPipe gives no mouth landmark.  The nose staying visible while
+        # the eyes/ears disappear is the best 2-D proxy for "only the mouth
+        # and nose are above the waterline".
+        out["mouth_at_water"] = bool(
+            nose_visible and (not eyes_visible or face_visibility < 0.50)
+        )
+
+        # Face-down: horizontal torso with the nose below the shoulder line.
+        if nose_visible and body_angle < 55.0:
+            shoulder_flags = [
+                PoseAnalyzer._lm_visible(landmarks, LM_LEFT_SHOULDER),
+                PoseAnalyzer._lm_visible(landmarks, LM_RIGHT_SHOULDER),
+            ]
+            if any(shoulder_flags):
+                shoulders = [
+                    landmarks[idx] for idx, flag in zip(
+                        (LM_LEFT_SHOULDER, LM_RIGHT_SHOULDER), shoulder_flags
+                    ) if flag
+                ]
+                shoulder_y = sum(p["y"] for p in shoulders) / len(shoulders)
+                out["face_down"] = bool(nose["y"] >= shoulder_y)
+            else:
+                out["face_down"] = bool(face_visibility < 0.40)
+
+        return out
+
+    def _wrist_motion_features(
+        self,
+        track_id: int,
+        shoulder_width: float,
+    ) -> Tuple[float, float, float]:
+        """Return normalised arm motion, downward-push and flail scores."""
+        history = list(self._wrist_history.get(track_id, ()))
+        if len(history) < 2:
+            return 0.0, 0.0, 0.0
+
+        scale = max(1.0, float(shoulder_width))
+        left_speeds, right_speeds, down_speeds, y_velocities = [], [], [], []
+        for (t0, lw0, rw0), (t1, lw1, rw1) in zip(history[:-1], history[1:]):
+            dt = t1 - t0
+            if dt <= 0:
+                continue
+            lvx = (lw1[0] - lw0[0]) / dt
+            lvy = (lw1[1] - lw0[1]) / dt
+            rvx = (rw1[0] - rw0[0]) / dt
+            rvy = (rw1[1] - rw0[1]) / dt
+            left_speeds.append(math.hypot(lvx, lvy) / scale)
+            right_speeds.append(math.hypot(rvx, rvy) / scale)
+            down_speeds.append((max(0.0, lvy) + max(0.0, rvy)) / (2.0 * scale))
+            y_velocities.append((lvy + rvy) / (2.0 * scale))
+
+        if not left_speeds or not right_speeds:
+            return 0.0, 0.0, 0.0
+
+        arm_motion = 0.5 * (
+            sum(left_speeds) / len(left_speeds)
+            + sum(right_speeds) / len(right_speeds)
+        )
+        arm_push_down = sum(down_speeds) / len(down_speeds)
+
+        # Repeated up/down reversals = flailing rather than one clean stroke.
+        signs = [
+            1 if v > 0.01 else (-1 if v < -0.01 else 0)
+            for v in y_velocities
+        ]
+        signs = [s for s in signs if s != 0]
+        reversals = sum(1 for a, b in zip(signs[:-1], signs[1:]) if a != b)
+        arm_flail = min(1.0, reversals / 4.0)
+        return float(arm_motion), float(arm_push_down), float(arm_flail)
+
+    def _update_leg_history(
+        self,
+        track_id: int,
+        landmarks: List[dict],
+        timestamp: float,
+    ) -> None:
+        if len(landmarks) <= LM_RIGHT_ANKLE:
+            return
+
+        def point(idx: int):
+            if not self._lm_visible(landmarks, idx):
+                return None
+            return (landmarks[idx]["x"], landmarks[idx]["y"])
+
+        entry = (
+            timestamp,
+            point(LM_LEFT_KNEE),
+            point(LM_RIGHT_KNEE),
+            point(LM_LEFT_ANKLE),
+            point(LM_RIGHT_ANKLE),
+        )
+        if all(p is None for p in entry[1:]):
+            return
+        history = self._leg_history.setdefault(
+            track_id, deque(maxlen=15)
+        )
+        history.append(entry)
+
+    def _leg_motion_features(
+        self,
+        track_id: int,
+        shoulder_width: float,
+    ) -> Tuple[float, float, float]:
+        """Return leg motion, left/right asymmetry and coordination in [0, 1]."""
+        history = list(self._leg_history.get(track_id, ()))
+        if len(history) < 2:
+            return 0.0, 1.0, 1.0
+
+        scale = max(1.0, float(shoulder_width))
+        left_speeds, right_speeds = [], []
+        left_y_vel, right_y_vel = [], []
+        for (t0, _, _, la0, ra0), (t1, _, _, la1, ra1) in zip(
+            history[:-1], history[1:]
+        ):
+            dt = t1 - t0
+            if dt <= 0:
+                continue
+            if la0 is not None and la1 is not None:
+                left_speeds.append(
+                    math.dist(la0, la1) / dt / scale
+                )
+                left_y_vel.append((la1[1] - la0[1]) / dt / scale)
+            if ra0 is not None and ra1 is not None:
+                right_speeds.append(
+                    math.dist(ra0, ra1) / dt / scale
+                )
+                right_y_vel.append((ra1[1] - ra0[1]) / dt / scale)
+
+        if not left_speeds or not right_speeds:
+            return 0.0, 1.0, 1.0
+
+        left_avg = sum(left_speeds) / len(left_speeds)
+        right_avg = sum(right_speeds) / len(right_speeds)
+        leg_motion = 0.5 * (left_avg + right_avg)
+        leg_asymmetry = max(
+            left_avg / max(right_avg, 0.05),
+            right_avg / max(left_avg, 0.05),
+        )
+
+        def cycles(velocities: List[float]) -> int:
+            signs = [
+                1 if v > 0.01 else (-1 if v < -0.01 else 0)
+                for v in velocities
+            ]
+            signs = [s for s in signs if s != 0]
+            return sum(1 for a, b in zip(signs[:-1], signs[1:]) if a != b)
+
+        left_cycles = cycles(left_y_vel)
+        right_cycles = cycles(right_y_vel)
+        max_cycles = max(1, left_cycles, right_cycles)
+        coordination = 1.0 - min(
+            1.0, abs(left_cycles - right_cycles) / max_cycles
+        )
+        return float(leg_motion), float(leg_asymmetry), float(coordination)
+
+    @staticmethod
+    def _is_arm_raised(landmarks: List[dict], shoulder_width: float) -> bool:
+        """True if either visible wrist is raised significantly above its shoulder."""
+        if len(landmarks) <= max(LM_LEFT_WRIST, LM_RIGHT_WRIST):
+            return False
+        margin = 0.25 * max(shoulder_width, 15.0)
+        pairs = (
+            (LM_LEFT_SHOULDER, LM_LEFT_WRIST),
+            (LM_RIGHT_SHOULDER, LM_RIGHT_WRIST),
+        )
+        for s_idx, w_idx in pairs:
+            sh = landmarks[s_idx]
+            wr = landmarks[w_idx]
+            if sh["visibility"] >= VISIBILITY_MIN and wr["visibility"] >= VISIBILITY_MIN:
+                if sh["y"] - wr["y"] >= margin:
+                    return True
+        return False
 
     @staticmethod
     def _body_angle(landmarks: List[dict]) -> Optional[float]:
@@ -442,8 +777,51 @@ class DrowningClassifier:
         model_path: str = "models/pose_landmarker_lite.task",
         risk_engine: Optional["RiskEngine"] = None,
         use_learned_risk_model: bool = True,
+        behavior_model_path: Optional[str] = None,
+        behavior_weight: float = 0.55,
+        behavior_interval: float = 0.5,
+        behavior_min_box: float = 48.0,
+        enable_pose: bool = True,
+        drowning_package_dir: Optional[str] = None,
+        drowning_package_mode: str = "fused",
+        drowning_package_weight: float = 0.70,
+        superres: bool = False,
+        superres_model: str = "models/superres/ESPCN_x2.pb",
+        superres_scale: int = 2,
+        superres_min_box: float = 24.0,
+        superres_max_box: float = 160.0,
+        superres_max_side: int = 640,
+        superres_sharpen: bool = True,
+        superres_clahe: bool = False,
     ):
-        self.pose = PoseAnalyzer(model_path=model_path)
+        # Optional box-focused super-resolution shared by pose + behaviour.
+        self.superres = None
+        if superres:
+            try:
+                from super_resolution import SuperResolver
+
+                self.superres = SuperResolver(
+                    model_path=superres_model,
+                    scale=superres_scale,
+                    enabled=True,
+                    min_box=superres_min_box,
+                    max_box=superres_max_box,
+                    max_side=superres_max_side,
+                    sharpen=superres_sharpen,
+                    clahe=superres_clahe,
+                )
+                if not self.superres.available:
+                    self.superres = None
+            except Exception as exc:  # pragma: no cover - optional feature
+                print(
+                    f"[DrowningClassifier] super-resolution disabled: {exc}"
+                )
+
+        self.pose = PoseAnalyzer(
+            model_path=model_path,
+            superres=self.superres,
+            enabled=enable_pose,
+        )
 
         if risk_engine is not None:
             self.risk = risk_engine
@@ -452,6 +830,43 @@ class DrowningClassifier:
         else:  # pragma: no cover
             self.risk = None
             print("[DrowningClassifier] WARNING: risk_engine unavailable.")
+
+        # Optional appearance classifier (cropped-person CNN).
+        self._behavior_weight = float(behavior_weight)
+        self._behavior_interval = max(0.0, float(behavior_interval))
+        self._behavior_min_box = float(behavior_min_box)
+        self._behavior_cache: Dict[int, float] = {}
+        self._behavior_last: Dict[int, float] = {}
+        self.behavior = None
+        if behavior_model_path and _BEHAVIOR_AVAILABLE:
+            self.behavior = BehaviorClassifier(
+                behavior_model_path, superres=self.superres
+            )
+            if not self.behavior.available:
+                self.behavior = None
+        elif behavior_model_path:
+            print("[DrowningClassifier] behavior_classifier unavailable.")
+
+        # Optional drowningpackage temporal GRU + rule behavior classifier.
+        self._drowning_package_weight = float(drowning_package_weight)
+        self.drowning_package = None
+        if drowning_package_dir and _DROWNING_PACKAGE_AVAILABLE:
+            pkg = DrowningPackageClassifier(
+                package_dir=drowning_package_dir,
+                mode=drowning_package_mode,
+            )
+            if pkg.available:
+                self.drowning_package = pkg
+        elif drowning_package_dir:
+            print("[DrowningClassifier] drowning_package module unavailable.")
+
+    def begin_frame(
+        self,
+        timestamp: float,
+        camera_motion: Optional[Sequence[float]] = None,
+    ):
+        if self.drowning_package is not None:
+            self.drowning_package.begin_frame(timestamp, camera_motion=camera_motion)
 
     # --------------------------------------------------
     # MAIN API
@@ -468,6 +883,8 @@ class DrowningClassifier:
         analyze_pose: bool = True,
         pose: Optional[PoseFeatures] = None,
         camera_motion: Optional[Sequence[float]] = None,
+        box_motion: float = 0.0,
+        near_object: bool = False,
     ) -> ClassificationResult:
         track_id = int(track_info.get("track_id", -1))
 
@@ -477,6 +894,20 @@ class DrowningClassifier:
             )
 
         features = pose.as_dict() if pose is not None else {}
+
+        appearance_prob = self._appearance_probability(
+            frame_bgr, box, track_id, timestamp
+        )
+
+        pkg_res: Optional[DrowningPackageResult] = None
+        if self.drowning_package is not None:
+            pkg_res = self.drowning_package.update(
+                track_id=track_id,
+                timestamp=timestamp,
+                box=box,
+                motion=box_motion,
+                near_object=near_object,
+            )
 
         if self.risk is None:  # pragma: no cover - fallback
             return ClassificationResult(
@@ -496,6 +927,17 @@ class DrowningClassifier:
             scene_type=scene_type,
             pose=features,
             camera_motion=camera_motion,
+            appearance_prob=appearance_prob,
+            appearance_weight=self._behavior_weight,
+            temporal_prob=(
+                pkg_res.score if (pkg_res is not None and pkg_res.ready) else None
+            ),
+            temporal_weight=self._drowning_package_weight,
+            temporal_label=(
+                pkg_res.predicted_class
+                if (pkg_res is not None and pkg_res.ready and pkg_res.predicted_class)
+                else None
+            ),
         )
 
         return ClassificationResult(
@@ -512,7 +954,41 @@ class DrowningClassifier:
             cues=assessment.cues,
             event=assessment.event,
             features=dict(assessment.features),
+            behavior_label=(
+                pkg_res.predicted_class
+                if (pkg_res is not None and pkg_res.ready)
+                else ""
+            ),
+            temporal_score=(
+                pkg_res.score if (pkg_res is not None and pkg_res.ready) else None
+            ),
         )
+
+    def _appearance_probability(
+        self,
+        frame_bgr: np.ndarray,
+        box: List[float],
+        track_id: int,
+        timestamp: float,
+    ) -> Optional[float]:
+        """Cached P(distress) from the optional crop classifier.
+
+        Runs at most once per ``behavior_interval`` seconds per track and is
+        skipped for boxes too small to classify reliably.
+        """
+        if self.behavior is None:
+            return None
+        x1, y1, x2, y2 = [float(v) for v in box]
+        if (x2 - x1) < self._behavior_min_box or (y2 - y1) < self._behavior_min_box:
+            return self._behavior_cache.get(track_id)
+
+        last = self._behavior_last.get(track_id)
+        if last is None or (timestamp - last) >= self._behavior_interval:
+            self._behavior_cache[track_id] = self.behavior.predict_box(
+                frame_bgr, box
+            )
+            self._behavior_last[track_id] = timestamp
+        return self._behavior_cache.get(track_id)
 
     # --------------------------------------------------
     # STATIC IMAGE SUPPORT
@@ -583,15 +1059,29 @@ class DrowningClassifier:
 
     def forget_track(self, track_id: int):
         self.pose.forget_track(track_id)
+        self._behavior_cache.pop(track_id, None)
+        self._behavior_last.pop(track_id, None)
+        if self.drowning_package is not None:
+            self.drowning_package.forget_track(track_id)
         if self.risk is not None:
             self.risk.forget_track(track_id)
 
     def reset(self):
         self.pose.reset()
+        self._behavior_cache.clear()
+        self._behavior_last.clear()
+        if self.drowning_package is not None:
+            self.drowning_package.reset()
         if self.risk is not None:
             self.risk.reset()
 
     def close(self):
+        if self.behavior is not None:
+            try:
+                self.behavior.close()
+            except Exception:
+                pass
+            self.behavior = None
         if self.pose._landmarker is not None:
             try:
                 self.pose._landmarker.close()

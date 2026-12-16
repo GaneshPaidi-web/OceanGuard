@@ -41,7 +41,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
+
+from water_mask import infer_water_layout
 
 Point = Tuple[float, float]
 Box = Sequence[float]
@@ -142,6 +145,246 @@ def box_anchor(box: Box, anchor: str = "feet") -> Point:
     else:
         cy = y2
     return (cx, cy)
+
+
+# --------------------------------------------------
+# DYNAMIC WATER BOUNDARY
+# --------------------------------------------------
+
+def resolve_water_layout(water_mask: Any) -> Tuple[str, str]:
+    """Return ``(orientation, land_side)`` for a WaterAnalysis-like object.
+
+    Newer ``WaterAnalysis`` objects carry the layout directly; older /
+    test doubles only expose ``mask`` and are handled by recomputing it.
+    """
+    mask = getattr(water_mask, "mask", None)
+    if mask is None:
+        return "none", "none"
+
+    orientation = getattr(water_mask, "layout", None)
+    land_side = getattr(water_mask, "land_side", None)
+    if orientation in ("horizontal", "vertical") and land_side in (
+        "top", "bottom", "left", "right"
+    ):
+        return orientation, land_side
+
+    return infer_water_layout(mask, getattr(water_mask, "land_mask", None))
+
+
+def _water_grid(mask: Any):
+    water = np.asarray(mask) > 128
+    if water.ndim != 2:
+        return None
+    h, w = water.shape[:2]
+    if h < 2 or w < 2:
+        return None
+    return water, h, w
+
+
+def _primary_water(water: np.ndarray) -> np.ndarray:
+    """Return the largest water blob.
+
+    Small blue/grey objects (rocks, buoys, clothing) must not drag the
+    shoreline across the frame, so the boundary is fitted to the biggest
+    connected water region only.
+    """
+    mask = (water.astype(np.uint8)) * 255
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num <= 1:
+        return water
+
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == best
+
+
+def _robust_line_fit(xs: Sequence[float], ys: Sequence[float]):
+    """Theil-Sen line fit - resistant to foam / person gaps in the mask.
+
+    Ordinary least squares lets a few columns where the waterline is
+    hidden (white foam, a swimmer, a boat) tilt the whole fence.  The
+    median of pairwise slopes does not.
+    """
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(ys, dtype=np.float64)
+    if xs.size < 2 or np.ptp(xs) < 1e-6:
+        return None
+
+    # Cap the O(n^2) pair count on very large frames.
+    if xs.size > 240:
+        idx = np.linspace(0, xs.size - 1, 240).astype(int)
+        xs, ys = xs[idx], ys[idx]
+
+    dx = xs[None, :] - xs[:, None]
+    dy = ys[None, :] - ys[:, None]
+    upper = dx[np.triu_indices(xs.size, k=1)] > 1e-9
+    slopes = dy[np.triu_indices(xs.size, k=1)][upper] / dx[
+        np.triu_indices(xs.size, k=1)
+    ][upper]
+    if slopes.size == 0:
+        return None
+
+    slope = float(np.median(slopes))
+    intercept = float(np.median(ys - slope * xs))
+
+    # One refit on points close to the robust line for a smoother result.
+    residual = np.abs(ys - (slope * xs + intercept))
+    keep = residual <= max(0.02, 3.0 * float(np.median(residual)) + 1e-6)
+    if int(keep.sum()) >= 2 and np.ptp(xs[keep]) > 1e-6:
+        try:
+            slope, intercept = np.polyfit(xs[keep], ys[keep], 1)
+        except (np.linalg.LinAlgError, ValueError):
+            pass
+
+    return float(slope), float(intercept)
+
+
+def _shoreline_model(mask: Any, orientation: str, land_side: str):
+    """Fit ``shore = slope * coord + intercept`` to the water/land edge.
+
+    For a horizontal layout the coordinate is normalised x and the result
+    is normalised y.  For a vertical layout the coordinate is normalised y
+    and the result is normalised x.  Returns
+    ``(slope, intercept, coord_min, coord_max)`` or ``None``.
+    """
+    grid = _water_grid(mask)
+    if grid is None or orientation not in ("horizontal", "vertical"):
+        return None
+    if land_side not in ("top", "bottom", "left", "right"):
+        return None
+
+    water, h, w = grid
+    water = _primary_water(water)
+    if not water.any():
+        return None
+
+    coords: List[float] = []
+    shores: List[float] = []
+
+    if orientation == "horizontal":
+        step = max(1, w // 160)
+        for col in range(0, w, step):
+            rows = np.flatnonzero(water[:, col])
+            if rows.size == 0:
+                continue
+            shore = rows[-1] if land_side == "bottom" else rows[0]
+            coords.append(col / float(w - 1))
+            shores.append(float(shore) / float(h - 1))
+        extent = np.flatnonzero(water.any(axis=0))
+        if extent.size == 0:
+            return None
+        lo, hi = extent[0] / float(w - 1), extent[-1] / float(w - 1)
+    else:
+        step = max(1, h // 160)
+        for row in range(0, h, step):
+            cols = np.flatnonzero(water[row, :])
+            if cols.size == 0:
+                continue
+            shore = cols[-1] if land_side == "right" else cols[0]
+            coords.append(row / float(h - 1))
+            shores.append(float(shore) / float(w - 1))
+        extent = np.flatnonzero(water.any(axis=1))
+        if extent.size == 0:
+            return None
+        lo, hi = extent[0] / float(h - 1), extent[-1] / float(h - 1)
+
+    fit = _robust_line_fit(coords, shores)
+    if fit is None:
+        return None
+
+    slope, intercept = fit
+    return slope, intercept, float(lo), float(hi)
+
+
+def dynamic_water_breach(
+    anchor_norm: Point,
+    mask: Any,
+    orientation: str,
+    land_side: str,
+    offset_ratio: float,
+) -> Tuple[bool, Optional[float]]:
+    """Does a normalised point lie beyond the dynamic water boundary?
+
+    The boundary is the fitted shoreline pushed ``offset_ratio`` *into the
+    water*.  A person is flagged when they are on the open-water side of
+    that line (i.e. away from the land).
+
+    Returns ``(breached, limit)``; ``limit`` is the normalised fence
+    coordinate on the relevant axis (useful for diagnostics/drawing).
+    """
+    model = _shoreline_model(mask, orientation, land_side)
+    if model is None:
+        return False, None
+
+    slope, intercept, _lo, _hi = model
+    x, y = float(anchor_norm[0]), float(anchor_norm[1])
+
+    if orientation == "horizontal":
+        limit = slope * x + intercept
+        if land_side == "bottom":
+            limit -= offset_ratio
+            return bool(y <= limit), limit
+        limit += offset_ratio
+        return bool(y >= limit), limit
+
+    limit = slope * y + intercept
+    if land_side == "right":
+        limit -= offset_ratio
+        return bool(x <= limit), limit
+    limit += offset_ratio
+    return bool(x >= limit), limit
+
+
+def _boundary_line_points(
+    mask: Any,
+    orientation: str,
+    land_side: str,
+    offset_ratio: float,
+    samples: int = 64,
+) -> List[Point]:
+    model = _shoreline_model(mask, orientation, land_side)
+    if model is None:
+        return []
+
+    slope, intercept, lo, hi = model
+    if offset_ratio:
+        if orientation == "horizontal":
+            intercept += -offset_ratio if land_side == "bottom" else offset_ratio
+        else:
+            intercept += -offset_ratio if land_side == "right" else offset_ratio
+
+    samples = max(2, int(samples))
+    points: List[Point] = []
+    for i in range(samples + 1):
+        coord = lo + (hi - lo) * (i / float(samples))
+        shore = slope * coord + intercept
+        if orientation == "horizontal":
+            points.append((clamp01(coord), clamp01(shore)))
+        else:
+            points.append((clamp01(shore), clamp01(coord)))
+    return points
+
+
+def dynamic_boundary_points(
+    mask: Any,
+    orientation: str,
+    land_side: str,
+    offset_ratio: float,
+    samples: int = 64,
+) -> List[Point]:
+    """Normalised points of the fence line, offset into the water."""
+    return _boundary_line_points(
+        mask, orientation, land_side, offset_ratio, samples
+    )
+
+
+def dynamic_shoreline_points(
+    mask: Any,
+    orientation: str,
+    land_side: str,
+    samples: int = 64,
+) -> List[Point]:
+    """Normalised points of the observed water/land edge."""
+    return _boundary_line_points(mask, orientation, land_side, 0.0, samples)
 
 
 # --------------------------------------------------
@@ -361,6 +604,8 @@ class Geofence:
             "min_water_ratio": self.min_water_ratio,
             "exclude_platforms": self.exclude_platforms,
             "platform_class_ids": list(self.platform_class_ids),
+            "dynamic_water_mode": self.dynamic_water_mode,
+            "water_offset_ratio": self.water_offset_ratio,
             "zones": [z.as_dict() for z in self.zones],
         }
 
@@ -484,46 +729,38 @@ class Geofence:
         breached_raw, zone_name, description = self.locate(anchor_norm)
 
         # Dynamic Water Geofence Mode:
-        # 1. When all/mostly water is present and no land is observable (underwater, pool, full water):
-        #    apply geofence directly to the bottom of the video frame.
-        # 2. When land is observed:
-        #    locate where water begins (shoreline) and apply geofence offset ~4-5cm (water_offset_ratio) into the water.
+        # The fence is placed *inside the water* on whichever side faces the
+        # land.  Water on the left and land on the right therefore produces
+        # a vertical fence; water above and land below produces a
+        # horizontal fence.  When no land is visible (open water, pool,
+        # underwater, sonar) the dynamic geofence is disabled entirely -
+        # we never fence land and never invent a boundary in open water.
         if self.dynamic_water_mode:
-            scene = (scene_type or "surface").lower()
-            has_no_land = scene in ("underwater", "sonar")
-            
-            # Check if water_mask indicates no land
-            if water_mask is not None and hasattr(water_mask, "mask") and water_mask.mask is not None:
-                mask = water_mask.mask
-                row_bottom = mask[-max(1, mask.shape[0]//5):, :]
-                if np.mean(row_bottom > 128) > 0.85:
-                    has_no_land = True
+            breached_raw = False
+            zone_name = None
+            description = ""
 
-            if has_no_land:
-                # Direct bottom boundary (bottom 5% of video)
-                if anchor_norm[1] >= 0.95:
+            scene = (scene_type or "surface").lower()
+            has_water_mask = (
+                water_mask is not None
+                and getattr(water_mask, "mask", None) is not None
+            )
+            if scene not in ("underwater", "sonar") and has_water_mask and in_water:
+                orientation, land_side = resolve_water_layout(water_mask)
+                crossed, _limit = dynamic_water_breach(
+                    anchor_norm,
+                    getattr(water_mask, "mask", None),
+                    orientation,
+                    land_side,
+                    self.water_offset_ratio,
+                )
+                if crossed:
                     breached_raw = True
-                    zone_name = "bottom-boundary"
-                    description = "reached bottom boundary in open/deep water"
-            else:
-                # Land is observed: check if water is observed
-                if in_water and in_water_ratio is not None and float(in_water_ratio) >= self.min_water_ratio:
-                    # Find shoreline column Y
-                    shoreline_y = 0.55 # default fallback
-                    if water_mask is not None and hasattr(water_mask, "mask") and water_mask.mask is not None:
-                        mask = water_mask.mask
-                        col_idx = int(np.clip(anchor_norm[0] * mask.shape[1], 0, mask.shape[1] - 1))
-                        water_rows = np.where(mask[:, col_idx] > 128)[0]
-                        if len(water_rows) > 0:
-                            shoreline_y = float(water_rows.max()) / float(mask.shape[0])
-                    
-                    # Apply geofence 4-5cm (~water_offset_ratio) past shoreline into water
-                    # In perspective CCTV, water extends towards smaller Y (further away) or deeper Y
-                    water_geofence_limit = shoreline_y - self.water_offset_ratio
-                    if anchor_norm[1] <= water_geofence_limit or anchor_norm[1] >= 0.96:
-                        breached_raw = True
-                        zone_name = "water-shoreline-boundary"
-                        description = f"crossed 4-5cm beyond safe shoreline into deep water"
+                    zone_name = "water-boundary"
+                    description = (
+                        f"crossed {self.water_offset_ratio * 100:.1f}% past the "
+                        f"{land_side} shoreline into open water"
+                    )
 
         result = GeofenceState(
             anchor=anchor_norm,

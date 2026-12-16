@@ -1,4 +1,4 @@
-# AquaGuard AI — Drowning Detection
+# OceanGuard AI — Drowning Detection
 
 Temporal drowning-risk detection for **beach / surface cameras**, **underwater
 cameras** and **sonar or monochrome feeds**.
@@ -29,7 +29,8 @@ swimmers.
 | Web app | Drew a frame counter only | Background jobs, progress polling, annotated MP4, alert CSV, live MJPEG dashboard |
 | Evaluation | None | Detector AP@0.5 and risk precision/recall/F1 tools |
 | Camera motion | Not compensated | Per-frame phase-correlation compensation subtracted from track speed/sink/horizontal cues; eliminates false alerts on panning/zooming cameras |
-| Rip-current geofence | None | Per-camera safe/danger polygons; person-only crossing alerts, boat/surfboard passengers excluded |
+| Rip-current geofence | None | Pole-camera safe/danger polygons; person-only crossing alerts, boat/surfboard passengers excluded. Shore videos keep geofence off. |
+| Camera locations & reports | None | Persistent shore/pole camera coordinates, approximate event pins derived from footage, and downloadable PDF reports. |
 
 ---
 
@@ -78,16 +79,52 @@ NORMAL / DISTRESS / DROWNING + reasons
 5. **Optional learned calibration** — `models/risk_model.pkl` can blend a
    gradient-boosted model trained on labelled tracks (see below).
 
+### 18 visible drowning indicators — implemented cues
+
+The pose layer now extracts head pitch, face visibility, wrist push/flail,
+knee/ankle motion and body-angle stability in addition to the original body
+angle and arm asymmetry. The risk engine maps them to these cues:
+
+| Indicator | Cue(s) |
+|---|---|
+| Repeated submerging / resurfacing | `submerge_resurface`, `bobbing`, `sinking`, `head_submerged` |
+| Uncontrolled arm movements | `arm_flail`, `arm_asymmetry`, `struggle`, `arm_raised` |
+| Vertical body position | `vertical_posture` |
+| Mouth/head repeatedly underwater | `head_submerged`, `head_below`, `mouth_at_water`, `submerge_resurface` |
+| Face-down or motionless | `face_down`, `inactivity`, `horizontal_no_progress` |
+| No forward progress | `no_forward_progress`, `struggle`, `horizontal_no_progress` |
+| Head tilted backward | `head_tilt_back` |
+| Mouth at water level | `mouth_at_water` |
+| Repeated vertical bobbing | `bobbing` |
+| Weak/ineffective strokes | `weak_strokes`, `struggle` |
+| Uncoordinated leg movements | `leg_uncoordinated` |
+| Grabbing/pushing at water | `arm_push_down`, `arm_flail` |
+| Sudden loss of movement | `movement_stop`, `inactivity` |
+| Unusual body posture | `unusual_posture`, `face_down`, `vertical_posture` |
+| Uncontrolled drifting | `uncontrolled_drift`, `struggle` |
+| Repeated attempts to reach surface | `submerge_resurface`, `bobbing`, `pose_lost` |
+| Difficulty maintaining position | `balance_loss`, `bobbing`, `stationary` |
+| Visible distress gestures | `distress_gesture`, `arm_raised`, `appearance_drowning` |
+
+`mouth_at_water` and `head_tilt_back` are 2-D MediaPipe proxies: the mouth has
+no landmark, so the detector uses nose visibility together with eye/ear
+visibility, and uses nose-versus-ear geometry for backward head tilt. The
+per-frame CSV and `--dump-features` output include all new pose features.
+
 ---
 
-## Geofencing — rip-current early warning
+## Geofencing — pole-camera rip-current early warning
+
+Geofencing is a **pole-camera** feature. Sea-shore videos use the shore profile,
+where `geofence.enabled` is `false`, so they are assessed for drowning risk only
+and do not emit geofence breaches or crossing alerts.
 
 A rip current pulls swimmers away from the beach. Waiting for thrashing or
-submersion is late; the geofence warns as soon as a **person** leaves the
+submersion is late; the pole geofence warns as soon as a **person** leaves the
 guarded area.
 
 Draw the safe swimming area (or an explicit danger / rip-current channel) once
-for the camera view on the **Live Stream** page:
+for the pole-camera view on the **Live Stream** page, using the pole profile:
 
 1. Start the stream so the camera view is visible.
 2. Click **🟢 Draw safe zone** (or **🔴 Draw danger zone**) and click points
@@ -209,7 +246,41 @@ Routes:
 | `/video_feed` | MJPEG stream |
 | `/stream_alerts` | JSON live alerts |
 | `/stream_control` | start/stop the streamer |
+| `/locations` | persistent camera map / location setup |
+| `/api/camera-locations` | read or update saved camera coordinates |
+| `/results/<job_id>/report.pdf` | downloadable PDF report |
 | `/health` | liveness + loaded model paths |
+
+### Camera map and PDF reports
+
+Open **Camera Map** in the navigation bar (or `/locations`) to set the shore
+and pole camera positions on an interactive MapLibre GL map. Search for a place,
+switch between street and satellite imagery, tilt into 3D terrain, then click
+the map or drag the camera marker and save. Coordinates, camera heading,
+horizontal field of view and the map zoom are written permanently to
+`configs/camera_locations.json`.
+
+When an analysis produces a **DROWNING**, **DISTRESS** or **GEOFENCE** event, the
+result page plots the camera and the flagged people on an event map. Person pins
+are approximate: they combine the saved camera position, heading, field of view,
+and the person's normalised position and bounding-box height in the footage. If
+no heading is configured, event pins stay at the camera location rather than
+inventing a direction.
+
+Every completed result page also has a **Download PDF report** button. The PDF
+contains the run summary, saved camera metadata, captured person/event
+snapshots, and an event log with footage positions and approximate coordinates.
+
+> MapLibre GL itself is bundled locally in `static/vendor/maplibre/`, so the
+> map page and the offline fallback work without loading any script from a CDN.
+> The detailed basemaps still need network access: OpenFreeMap vector tiles,
+> Esri satellite imagery, AWS terrain tiles and Photon place search are fetched
+> from public services. If the network is unavailable (or the online style fails
+> to load), the map automatically switches to a bundled Natural Earth fallback
+> stored in `static/maps/`. The fallback shows coastlines, land, lakes, rivers
+> and national borders, and needs no remote requests. Camera coordinates can
+> still be typed and saved while offline; satellite imagery, 3D terrain and
+> place search remain online-only.
 
 ### Command line
 
@@ -230,6 +301,10 @@ python video_processor.py beach.mp4 --dump-features outputs/features/beach.csv
 | Flag | Meaning |
 | --- | --- |
 | `--config` | YAML config (default `configs/pipeline.yaml`) |
+| `--conf` | Near/large-person confidence; a bare `--conf` switches to fixed-threshold mode |
+| `--conf-far` | Far/small-person confidence (keeps distance-adaptive mode on) |
+| `--no-distance-adaptive` | Use one fixed `--conf` for every box |
+| `--far-box-ratio` / `--near-box-ratio` | Box-height/frame-height cutoffs for "far" / "near" |
 | `--sample-fps` | Frames analysed per second (2 is usually enough) |
 | `--max-frames` | Stop after N analysed frames |
 | `--tta` | Horizontal-flip test-time augmentation (slower, more recall) |
@@ -254,7 +329,20 @@ Environment variables override the file:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `DFINE_ONNX` | `models/dfine_s_coco.onnx` | detector path |
+| `DFINE_CONF` | `0.94` | near/large-person threshold for the shore profile (also the fixed threshold when adaptive mode is off). COCO D-FINE: `0.60`–`0.95`. The fine-tuned `dfine_swimmer` model: ~`0.25` (its scores run much lower) |
+| `DFINE_CONF_FAR` | `0.50` | far/small-person threshold used by distance-adaptive mode |
+| `DISTANCE_ADAPTIVE` | `1` (YAML) | enable size-based per-box confidence thresholds |
+| `FAR_BOX_RATIO` | `0.12` | box height / frame height at or below which a person is "far" |
+| `NEAR_BOX_RATIO` | `0.28` | box height / frame height at or above which a person is "near" |
+| `CAMERA_ROLE` | `shore` | `shore` = full drowning pipeline; `pole` = geofence crossings only |
+| `ENABLE_POSE` | `1` | disable MediaPipe pose for pole/geofence-only profiles |
+| `CLASSIFY_RISK` | `1` | disable drowning risk classification (pole profiles) |
+| `DROWNING_ALERTS` | `1` | emit DROWNING/DISTRESS alerts (pole profiles set `0`) |
+| `CROSSING_CONFIRM_HITS` | `3` | consecutive track hits before a geofence crossing can fire (pole uses `5`) |
 | `POSE_MODEL` | `models/pose_landmarker_lite.task` | pose model |
+| `SUPERRES` | `1` (YAML) | box-focused super-resolution for pose/behaviour crops |
+| `SUPERRES_MODEL` | `models/superres/ESPCN_x2.pb` | SR model (ESPCN/EDSR/FSRCNN/LapSRN) |
+| `SUPERRES_SCALE` | `2` | SR upscale factor |
 | `SAMPLE_FPS` | `2` | analysis frame rate |
 | `BATCH_SIZE` | `8` | ONNX tile batch |
 | `ENABLE_TTA` | `0` | flip TTA |
@@ -262,13 +350,165 @@ Environment variables override the file:
 | `MAX_UPLOAD_MB` | `500` | upload limit |
 | `HOST` / `PORT` | `127.0.0.1` / `5000` | server bind |
 | `FFMPEG_PATH` | auto | explicit ffmpeg binary |
-| `AQUAGUARD_CONFIG` | `configs/pipeline.yaml` | alternate config file |
+| `AQUAGUARD_CONFIG` | `configs/pipeline.yaml` | alternate config file (e.g. `configs/cameras/pole.yaml` or `configs/cameras/shore.yaml`) |
 
 Example: point the live dashboard at a beach camera:
 
 ```powershell
 $env:STREAM_SOURCE = "rtsp://user:pass@192.168.1.20:554/stream1"
 python app.py
+```
+
+> **Detector choice:** `models/dfine_s_coco.onnx` is the default and is well
+> calibrated on beach/surface footage (people often score `0.7`–`0.9`). The
+> fine-tuned `models/dfine_swimmer` model produces much lower scores
+> (~`0.22`–`0.32` on the bundled beach clip), so a `0.55` threshold detects
+> nothing. Use `DFINE_ONNX=models/dfine_swimmer` with `DFINE_CONF=0.25`, or
+> retrain/recalibrate that model before raising the threshold.
+
+### Long-distance vs short-distance cameras
+
+A wide/far camera produces small person boxes; their detector confidence is
+naturally lower, so a high threshold drops real people. A close camera produces
+large boxes; a lower threshold lets in large false objects (umbrellas, rocks,
+boats). OceanGuard supports both fixed per-video thresholds and automatic
+size-based thresholds.
+
+**Automatic (default in `configs/pipeline.yaml`)** — one config handles both:
+
+```yaml
+detector:
+  conf: 0.45          # near/large boxes (short-distance camera)
+  distance_adaptive: true
+  conf_far: 0.30      # far/small boxes (long-distance camera)
+  far_box_ratio: 0.12 # box height / frame height below this = far
+  near_box_ratio: 0.28# box height / frame height above this = near
+```
+
+Boxes between the two ratios get a linearly blended threshold. The detector is
+run at a lower internal floor so small people are not discarded before this
+per-box filter, then each person box must clear its own threshold.
+
+**Fixed per-video thresholds** — pass `--conf` without `--conf-far`:
+
+```powershell
+# Long-distance camera: lower threshold to keep small swimmers
+python video_processor.py long_distance.mp4 --conf 0.30 --no-distance-adaptive
+
+# Short-distance camera: higher threshold to reject large false objects
+python video_processor.py short_distance.mp4 --conf 0.55 --no-distance-adaptive
+```
+
+**Tune adaptive mode per video** — `--conf` is the near threshold:
+
+```powershell
+python video_processor.py long_distance.mp4  --conf 0.45 --conf-far 0.28
+python video_processor.py short_distance.mp4 --conf 0.55 --conf-far 0.35
+```
+
+Environment equivalents:
+
+```powershell
+$env:DISTANCE_ADAPTIVE = "1"
+$env:DFINE_CONF       = "0.60"   # near/large boxes
+$env:DFINE_CONF_FAR   = "0.30"   # far/small boxes
+$env:FAR_BOX_RATIO    = "0.12"
+$env:NEAR_BOX_RATIO   = "0.28"
+python app.py
+```
+
+The web dashboard uses the YAML/env configuration (automatic mode by default),
+so one app instance handles both camera distances. For different settings per
+camera, start separate instances with `AQUAGUARD_CONFIG` pointing at different
+YAML files.
+
+How to calibrate: run the long-distance clip once at a low fixed threshold
+(e.g. `--conf 0.25 --no-distance-adaptive`), inspect the annotated output, then
+raise `conf_far` until false objects disappear while swimmers remain. Do the
+same for the short-distance clip with `conf` (start at `0.60`). The per-box
+ratios default to `0.12`/`0.28`; raise them if your far camera still shows
+large false objects.
+
+### Camera profiles: pole (geofence) vs shore (drowning)
+
+The two camera roles are separate profiles:
+
+| | `configs/cameras/pole.yaml` | `configs/cameras/shore.yaml` |
+|---|---|---|
+| Job | Geofence crossing only | Drowning / distress risk |
+| Detector | `dfine_s_coco.onnx`, `conf 0.25`, 1280×1280 tiles, flip TTA | `dfine_s_coco.onnx`, `conf 0.94`, adaptive far/near thresholds |
+| Pose / behaviour | **Off** | **On** |
+| Super-resolution | **Off** | **On** |
+| Risk / drowning alerts | **Off** | **On** |
+| Geofence | **On** — danger polygon (sample in `configs/geofence_pole.json`) | **Off** — drowning risk only |
+| Crossing gate | **5 consecutive track hits** | Not used (geofence disabled) |
+
+```powershell
+# Pole camera: detect small people and emit geofence crossings only
+python video_processor.py pole.mp4 --config configs/cameras/pole.yaml
+
+# Shore camera: full pose + behaviour + SR drowning pipeline
+python video_processor.py shore.mp4 --config configs/cameras/shore.yaml
+```
+
+The home page has **two separate upload cards**: *Sea Shore* and *Pole Camera*.
+Drop a file into the matching card; the hidden form field sets the camera role
+for that job. One running app keeps a cached pipeline per role, so shore and
+pole videos can be analysed from the same page. The results page shows the
+selected profile, and pole results replace the drowning cards with crossing /
+breached-track / people-tracked statistics. The pole pipeline is loaded lazily
+on the first pole upload.
+
+For the pole camera, replace the sample danger polygon in
+`configs/geofence_pole.json` with the real shoreline/water boundary. The sample
+marks the top half of the frame as the forbidden water zone; it is only a
+placeholder. The pole profile sets `require_in_water: false`, so people are
+tracked on sand and at the waterline; a crossing is emitted only after five
+consecutive hits, which suppresses single-frame flicker. When the app runs with
+`AQUAGUARD_CONFIG=configs/cameras/pole.yaml`, the Live Stream geofence editor
+saves to `configs/geofence_pole.json`. Shore videos ignore geofence entirely;
+`configs/cameras/shore.yaml` and the default `configs/pipeline.yaml` both set
+`geofence.enabled: false`.
+
+The profiles use the same detector weights initially. If small-person recall on
+the pole camera is still poor, fine-tune a person-only detector on pole frames
+and point `detector.onnx` in `pole.yaml` at `models/pole_person.onnx`. Keep that
+checkpoint separate from the shore detector.
+
+To run both cameras as separate services instead (optional), start two app
+instances with different configs and ports:
+
+```powershell
+$env:AQUAGUARD_CONFIG = "configs/cameras/pole.yaml";  $env:PORT = "5001"; python app.py
+$env:AQUAGUARD_CONFIG = "configs/cameras/shore.yaml"; $env:PORT = "5002"; python app.py
+```
+
+### Box-focused super-resolution
+
+When `detector.superres` is enabled, each **person crop** is upscaled and
+sharpened before MediaPipe pose and the behaviour CNN see it. The detector
+still runs on the full frame / tiles, so SR does **not** move boxes or change
+detector confidence — it only gives small/distant people more pixels for the
+downstream crop models.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `superres` | `true` | enable crop SR |
+| `superres_model` | `models/superres/ESPCN_x2.pb` | ESPCN / EDSR / FSRCNN / LapSRN model |
+| `superres_scale` | `2` | upscale factor |
+| `superres_min_box` | `24` | skip crops smaller than this (px) |
+| `superres_max_box` | `160` | skip crops larger than this (px) |
+| `superres_max_side` | `640` | hard cap on the SR output side |
+| `superres_sharpen` | `true` | unsharp mask after SR |
+| `superres_clahe` | `false` | optional CLAHE on the SR crop |
+
+The included ESPCN x2 model is ~86 KB. If it is missing, the pipeline falls
+back to Lanczos upscale + unsharp so nothing breaks. To keep training crops
+consistent with runtime:
+
+```powershell
+python tools/make_behavior_crops.py --dataset datasets/drowning_behavior `
+  --out crops --sr
 ```
 
 ---
@@ -285,6 +525,16 @@ python tools/download_datasets.py --figshare-underwater
 The Figshare set is 5,613 underwater images (Swimming / Struggling / Drowning,
 CC BY 4.0). Kaggle and Roboflow sources are also supported; API keys are read
 from the environment.
+
+To show a reviewer what data was used, generate a provenance + statistics +
+sample-grid report (raw images stay out of git):
+
+```powershell
+python tools/dataset_report.py --dataset datasets/underwater_drowning --source figshare
+```
+
+This writes `docs/dataset_report.md`, `docs/dataset_stats.json` and
+`docs/dataset_samples.jpg`. See `docs/DATASET.md` for sources and licensing.
 
 ### 2. Convert annotations to COCO and generate a D-FINE config
 
@@ -350,6 +600,51 @@ If you have no labels yet, `--pseudo-labels` bootstraps from the rule engine's
 own levels. That is self-distillation (it smooths the rules) and is a sanity
 check, not a substitute for annotations.
 
+### 5. Train the appearance classifier (optional)
+
+The rule engine is the decision maker; a small CNN can add a *learned* cue
+from cropped persons (Swimming vs Distress). This is not a replacement for the
+temporal engine — a single frame is ambiguous — but it improves the
+drowning/not-drowning signal.
+
+```powershell
+# 1. Convert the dataset keeping the behaviour classes.
+python tools/prepare_dataset.py --format yolo `
+  --source datasets/underwater_drowning `
+  --out datasets/drowning_behavior `
+  --data-yaml datasets/underwater_drowning/data.yaml `
+  --class-mode keep
+
+# 2. Crop each annotated person into safe/ and distress/ folders.
+python tools/make_behavior_crops.py `
+  --dataset datasets/drowning_behavior --out crops --max-per-class 1500
+
+# 3. Train and export ONNX (+ sidecar JSON with class names).
+python tools/train_behavior_classifier.py `
+  --crops crops --epochs 20 --export models/behavior_clf.onnx
+```
+
+Then enable it in `configs/pipeline.yaml`:
+
+```yaml
+detector:
+  use_behavior_model: true
+  behavior_onnx: models/behavior_clf.onnx
+  behavior_weight: 0.55     # max contribution of the appearance cue
+  behavior_interval: 0.5    # classifier runs per track (seconds)
+  behavior_min_box: 48      # skip crops smaller than this
+```
+
+The score enters `RiskEngine` as the `appearance_drowning` cue, below the
+critical cues, and is still smoothed by the EMA + hysteresis. Disabled by
+default, so existing behaviour is unchanged until you opt in.
+
+`tools/colab_finetune.ipynb` runs the whole flow (download → prepare → crop →
+train → export → save to Drive) on a free Colab GPU.
+
+> A detector fine-tune and an appearance classifier are **two different
+> models**. Detection stays with D-FINE; the classifier only judges the crop.
+
 ---
 
 ## Evaluation
@@ -366,6 +661,27 @@ python tools/evaluate.py detector `
 
 Reports precision, recall, F1, AP@0.5 and TP/FP/FN. Add `--export metrics.json`
 to save the numbers.
+
+Compare **D-FINE vs YOLO** on the same images and ground truth:
+
+```powershell
+python tools/compare_models.py `
+  --images datasets/drowning/images/val `
+  --annotations datasets/drowning/annotations/instances_val.json `
+  --dfine models/dfine_s_coco.onnx `
+  --yolo yolo11n.pt `
+  --conf-threshold 0.35 `
+  --out docs/model_comparison
+```
+
+Both models use the same matching code, IoU and confidence threshold. It
+reports precision, recall, F1, accuracy (TP/(TP+FP+FN)), image accuracy,
+AP@0.5 and mAP@0.5:0.95, and writes
+`docs/model_comparison.{md,json,csv}`.
+
+> "Accuracy" is not a standard detection metric; the table includes it for
+> completeness alongside precision/recall/F1/AP. Compare models of similar
+> size (e.g. D-FINE-S vs YOLO11s/m), not D-FINE-S vs YOLO11n.
 
 Risk engine (labelled feature dumps):
 
@@ -427,7 +743,16 @@ blue sky is not mistaken for underwater footage.
 | Video has no audio | Expected: annotated output is video-only |
 | H.264 encode fails | Install ffmpeg or set `FFMPEG_PATH`; mp4v fallback is automatic |
 | Too many false alerts on land | Check `water_ratio` in the detection CSV; raise `IN_WATER_THRESHOLD` in `risk_engine.py` or fix water mask thresholds | If alerts persist on beach footage, verify camera-motion compensation is working (the pipeline estimates global panning/zooming motion via `cv2.phaseCorrelate` and subtracts it from track features). Set `AQUAGUARD_DEBUG=1` to dump per-track features CSV for inspection. |
-| Missed small swimmers | Increase `--tta`, raise input resolution/tiling, or fine-tune D-FINE on in-water people |
+| False persons detected | Raise `detector.conf` / `DFINE_CONF` toward `0.65` with the COCO model. If you use `models/dfine_swimmer`, use ~`0.25` instead — its scores are much lower. |
+| Two boxes on one close-up person | The person straddles a tile boundary and each tile returns a partial box. The shore detector's full-frame consolidation pass merges those fragments automatically. Raising confidence will not help because both fragments score >0.9; lower `tile_w`/`tile_h` or use a frame-sized tile only if you do not need small-person recall. |
+| No persons detected | Lower `DFINE_CONF` toward `0.35` (or `DFINE_CONF_FAR` toward `0.28` in adaptive mode), and make sure `DFINE_ONNX` points at `models/dfine_s_coco.onnx`. Never use `0.55` with `dfine_swimmer`. |
+| Missed small swimmers | Lower `conf_far` / `DFINE_CONF_FAR`, enable `detector.superres` (box-focused SR), increase `--tta`, raise input resolution/tiling, or fine-tune D-FINE on in-water people. |
+| Two cameras need different thresholds | Keep `distance_adaptive: true` (`conf` = near/short-distance, `conf_far` = far/long-distance), or run each video with a fixed `--conf` plus `--no-distance-adaptive`. |
+| Pole camera misses small people | Raise `tile_w`/`tile_h` (1280 or 1536), enable `tta: true`, lower `conf` toward `0.20`, and check `sample_fps`. Fine-tune `models/pole_person.onnx` if recall is still poor. |
+| Pole camera emits no crossing events | Confirm the danger polygon in `configs/geofence_pole.json`, and keep `crossing_confirm_hits: 5`, `hold_seconds: 0`, `min_track_age: 0`, `require_in_water: false`. A track must survive 5 consecutive frames. |
+| Pole camera emits too many crossings | Raise `crossing_confirm_hits`, require a larger `min_box`/track age, raise `conf`, or make the danger polygon smaller. The sample polygon is only a placeholder. |
+| Shore profile emits no drowning alerts | Check `camera_role: shore`, `classify_risk: true`, `drowning_alerts: true`, and `use_drowning_package: true` in `configs/cameras/shore.yaml`. |
+| Shore video still shows geofence alerts | Use the **Sea Shore** upload card and keep `geofence.enabled: false` in `configs/cameras/shore.yaml` / `configs/pipeline.yaml`. Geofence crossings belong to the pole profile. |
 | Slow 4K processing | Lower `--sample-fps`, reduce `--batch-size` if RAM-bound, process 1080p proxies |
 
 ---
@@ -441,16 +766,24 @@ detection_pipeline.py       detector + tracker + pose scheduling + fusion
 drowning_classifier.py      MediaPipe pose features + classifier wrapper
 risk_engine.py              temporal risk scoring
 geofence.py                 safe/danger polygons, boat exclusion, rip-current alerts
+behavior_classifier.py      optional ONNX crop classifier (Swimming vs Distress)
 water_mask.py               water segmentation / in-water ratio
 sonar_detector.py           classical sonar blobs + fusion
 underwater_preprocessor.py  scene detection and enhancement
 video_processor.py          end-to-end video/image processing + CLI
 configs/pipeline.yaml       runtime configuration
 configs/geofence.json       geofence polygons/settings for the current camera
+configs/camera_locations.json  persistent shore/pole camera coordinates
 models/                     ONNX, pose and optional risk models
 templates/, static/         dashboard UI
 tools/download_datasets.py  dataset downloaders
 tools/prepare_dataset.py    YOLO/VOC/COCO -> COCO + D-FINE configs
+tools/make_behavior_crops.py       crop persons into safe/distress folders
+tools/train_behavior_classifier.py train + export the appearance CNN
+tools/colab_finetune.ipynb         end-to-end Colab training notebook
+tools/dataset_report.py     provenance + stats + sample grid for reviewers
+tools/compare_models.py     D-FINE vs YOLO metrics on the same data
+docs/DATASET.md             dataset sources, licensing, reproduction
 tools/train_dfine.py        D-FINE training / export launcher
 tools/train_risk_model.py   learned risk calibration
 tools/evaluate.py           detector and risk metrics

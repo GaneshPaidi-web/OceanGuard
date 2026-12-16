@@ -1,0 +1,58 @@
+# Long-distance / pole camera profile.
+# ====================================
+# Purpose: detect small people and emit GEOFENCE_ENTER / GEOFENCE_EXIT
+# events only. No pose, no behaviour model, no super-resolution, no drowning
+# alerts. Use this with a fixed pole-mounted camera.
+#
+#   python video_processor.py pole.mp4 --config configs/cameras/pole.yaml
+#
+# The geofence is a danger polygon in configs/geofence_pole.json. Replace the
+# sample "water / beyond pole line" polygon with the real line for your camera.
+
+detector:
+  onnx: models/dfine_s_coco.onnx
+  conf: 0.25                 # low threshold for small/far people
+  distance_adaptive: false   # one fixed threshold for this camera
+  # 1280x1280 tiles are downscaled to the 640x640 ONNX input, which gives
+  # roughly 2x the effective resolution of a full-frame 640 inference.
+  tile_w: 1280
+  tile_h: 1280
+  overlap: 0.25
+  batch_size: 8
+  tta: true                  # flip TTA improves small-person recall
+  camera_role: pole
+  enable_pose: false
+  classify_risk: false
+  drowning_alerts: false
+  crossing_confirm_hits: 5   # 5 consecutive track hits before a crossing
+  use_behavior_model: false
+  use_drowning_package: false
+  superres: false
+  enable_sonar: false
+  # The dynamic water geofence needs the water mask to locate the shoreline
+  # and push the fence into the water.  This is still geofence-only; pose,
+  # behaviour, drowning risk and super-resolution remain disabled below.
+  enable_water_mask: true
+  max_pose_tracks: 0
+  use_learned_risk_model: false
+
+processing:
+  sample_fps: 2.0
+
+geofence:
+  enabled: true
+  config_file: configs/geofence_pole.json
+  # Pole camera only: draw/use the dynamic water fence (green observed
+  # shoreline + yellow/orange boundary pushed into the water).  The shore
+  # profile keeps its geofence disabled.
+  dynamic_water_mode: true
+  require_in_water: false
+  min_water_ratio: 0.0
+  hold_seconds: 0.0
+  clear_seconds: 3.0
+  min_track_age: 0.0
+  anchor: feet
+  # Only boats (COCO 8) suppress a crossing. A surfboard/bodyboard is a
+  # flotation aid; treating it as a platform hid real swimmers crossing the
+  # water boundary on this camera.
+  platform_class_ids: [8]
