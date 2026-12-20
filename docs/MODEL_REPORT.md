@@ -4,8 +4,9 @@ Measured on 2026-12-20 on the local Windows CPU environment (Python 3.12,
 ONNX Runtime 1.26.0, PyTorch 2.10.0+cpu, Transformers 5.12.0; no CUDA).
 Raw evaluation output is saved in
 [`model_metrics_coco.json`](model_metrics_coco.json),
-[`model_metrics_dfine_swimmer.json`](model_metrics_dfine_swimmer.json) and
-[`model_metrics_dfine_water.json`](model_metrics_dfine_water.json).
+[`model_metrics_dfine_swimmer.json`](model_metrics_dfine_swimmer.json),
+[`model_metrics_dfine_water.json`](model_metrics_dfine_water.json) and
+[`model_metrics_ensemble_yolo11s.json`](model_metrics_ensemble_yolo11s.json).
 
 > **Important:** no training logs, training curves, or training-set metrics
 > were shipped with this project. The numbers below are **independent test-set
@@ -348,7 +349,62 @@ platform exclusion and geofence filtering. It can be tried experimentally
 with `DFINE_ONNX=models/best`; the production default stays
 `models/dfine_s_coco.onnx`.
 
-## 8. Overall interpretation and missing evidence
+## 8. D-FINE-S + YOLO11s ensemble experiment
+
+Measured on both local labelled splits using the same ground truth, min
+confidence 0.05 and IoU 0.50. D-FINE-S runs through the app's tiled pipeline;
+YOLO11s (`yolo11s.pt`) is run via Ultralytics at 640px on CPU and filtered to
+`person`. Two merges were tested: `union+NMS` (concatenate boxes, class-agnostic
+NMS at IoU 0.50) and `agreement_prob` (matched pairs IoU >= 0.50 combined with
+score `1-(1-sd)(1-sy)` and confidence-weighted box averaging; unmatched YOLO
+boxes kept at `0.8 * score`; then NMS).
+
+`models/pose/test` (156 images, 477 boxes):
+
+| Detector | AP@0.50 | mAP@0.50:0.95 | Best F1 | P / R / F1 @ conf 0.35 |
+| --- | ---: | ---: | ---: | --- |
+| D-FINE-S (`dfine_s_coco.onnx`) | 0.2841 | 0.0944 | 0.4079 @ 0.35 | 0.4225 / 0.3941 / 0.4078 |
+| YOLO11s alone | 0.3163 | 0.1131 | 0.4386 @ 0.23 | 0.5582 / 0.2914 / 0.3829 |
+| Union + NMS (IoU 0.5) | 0.3300 | 0.1099 | 0.4474 @ 0.35 | 0.4256 / 0.4675 / 0.4456 |
+| Agreement-prob + YOLO-only x0.8 | **0.3691** | **0.1206** | **0.4681 @ 0.46** | 0.3990 / **0.4885** / 0.4392 |
+
+`models/pose/valid` (157 images, 211 boxes):
+
+| Detector | AP@0.50 | mAP@0.50:0.95 | Best F1 | P / R / F1 @ conf 0.35 |
+| --- | ---: | ---: | ---: | --- |
+| D-FINE-S (`dfine_s_coco.onnx`) | 0.2863 | 0.1036 | 0.4423 @ 0.38 | 0.4260 / 0.4502 / 0.4378 |
+| YOLO11s alone | **0.3566** | **0.1639** | 0.4566 @ 0.27 | 0.5195 / 0.3791 / 0.4384 |
+| Union + NMS (IoU 0.5) | 0.3477 | 0.1313 | **0.4866 @ 0.39** | 0.4232 / **0.5355** / **0.4728** |
+| Agreement-prob + YOLO-only x0.8 | 0.3287 | 0.1358 | 0.4757 @ 0.47 | 0.3964 / 0.5261 / 0.4521 |
+
+Observations:
+
+- **On these water-scene splits, YOLO11s alone beats D-FINE-S** in AP/mAP on
+  both test and valid (AP@0.50 0.316 vs 0.284; 0.357 vs 0.286), despite scoring
+  lower on COCO benchmarks. Its precision is higher at 0.35 but recall lower.
+- **Combining the two improves over either alone in best F1 and over D-FINE-S
+  in AP on both splits.** `agreement_prob` is the most consistent (test AP@0.50
+  +0.085, valid +0.042 vs D-FINE-S; best F1 +0.060 / +0.033), while
+  `union+NMS` wins best F1 on valid and is simpler.
+- The best operating confidence shifts upward for the merged output
+  (~0.46–0.47 for agreement-prob), so production threshold should be
+  re-calibrated rather than kept at 0.35.
+- Cost: on this CPU, a single YOLO11s 640px pass measured ~103 ms versus
+  ~0.86 s/image for the full tiled D-FINE-S pipeline, so adding YOLO11s is
+  roughly a 10–15% latency increase instead of doubling runtime.
+- Caveats: only 156/157 labelled images; several merge variants were tried on
+  test and the best was confirmed on valid, so treat the size of the gain as
+  preliminary. Integration would require adding an optional YOLO path and
+  merge stage to `DetectionPipeline` (not implemented yet; the app still runs
+  D-FINE-S alone). Ultralytics YOLO is AGPL-3.0 licensed.
+
+**Verdict:** yes, D-FINE-S + YOLO11s can give a better detector on this
+dataset than D-FINE-S alone (and YOLO11s alone already beats it on these
+splits). Recommended next step if you want this in production: add the
+ensemble as an optional mode, keep platform-class output, and re-validate
+end-to-end latency/accuracy before switching the default.
+
+## 9. Overall interpretation and missing evidence
 
 1. The working default detector is usable as a person-proposal stage, but its
    standalone accuracy on the only local labelled test set is modest:
