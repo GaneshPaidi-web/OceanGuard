@@ -10,6 +10,40 @@ Raw evaluation output is saved in
 > were shipped with this project. The numbers below are **independent test-set
 > measurements**, not training accuracy.
 
+## At a glance: overall detector metrics
+
+Default working detector (`models/dfine_s_coco.onnx`) on the 156-image /
+477-box test split (drowning + swimming boxes combined, confidence 0.35):
+
+```
++-----------------------------------------------------------------+
+|  OVERALL TEST METRICS - DEFAULT DETECTOR (conf = 0.35)           |
+|  156 images | 477 true boxes (drowning + swimming)               |
++----------------------+------------------------------------------+
+|  Accuracy            |  25.61 %   (TP=188, FP=257, FN=289)      |
+|  Precision           |  42.25 %   (of its boxes, how many are real) |
+|  Recall              |  39.41 %   (how many real boxes it found) |
+|  F1-score            |  40.78 %   (balance of precision & recall) |
+|  Image accuracy      |  31.41 %   (49 / 156 images fully correct) |
++----------------------+------------------------------------------+
+```
+
+Per labelled class (how many true boxes were found at confidence 0.35):
+`drowning` 53 / 151 = 35.10 %, `swimming` 135 / 326 = 41.41 %.
+
+At confidence 0.25 the same model gives Precision 28.80 %, Recall 45.28 %,
+F1 35.21 %, Accuracy 21.36 %.
+
+**Important limitation:** the default D-FINE model only detects the COCO
+class **person**; it does not classify a person as `drowning` or `swimming`.
+The per-class numbers above are detection recall per labelled class, not a
+drowning-vs-swimming classification accuracy. `models/dfine_swimmer` does
+not solve this either: its classes are `boat`, `swimmer`, `buoy`, `jetski`,
+`life_saving_appliances` (no `drowning` class), and it performs poorly on
+this split (overall F1 0.072 at confidence 0.25). A drowning-vs-swimming
+classification metric requires a model trained on those labels plus a
+matching labelled test set.
+
 ## 1. Runtime models
 
 | Role | Path | Details | Size |
