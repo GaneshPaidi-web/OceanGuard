@@ -243,7 +243,60 @@ independent labelled test set, and their training provenance/metrics are
 missing. If they are intended for production, retrain/re-validate them on a
 matching labelled dataset and record a proper model card.
 
-## 6. Overall interpretation and missing evidence
+## 6. Optional models vs the default: `dfine_swimmer` and `drowningpackage`
+
+### Detector comparison on the same labelled pose test split
+
+| Model | AP@0.50 | AP@0.75 | mAP@0.50:0.95 | Best F1 | P / R / F1 @ 0.25 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Default `models/dfine_s_coco.onnx`** | **0.2841** | **0.0436** | **0.0944** | **0.4079** | **0.2880 / 0.4528 / 0.3521** |
+| `models/dfine_swimmer` | 0.0125 | 0.0011 | 0.0041 | 0.0747 | 0.0688 / 0.0755 / 0.0720 |
+| `models/drowningpackage` detector | 0.0125 | 0.0011 | 0.0041 | 0.0747 | 0.0688 / 0.0755 / 0.0720 |
+
+The `drowningpackage` detector row is the package's bundled
+`models/drowningpackage/dfine_swimmer/model.safetensors`; its SHA-256 is
+identical to `models/dfine_swimmer/model.safetensors`, same 5-class config
+and preprocessing, so it inherits the same measured detector accuracy. It is
+**much worse than the default detector** on the test split (about 22.7x lower
+AP@0.50, 5.5x lower best F1, 6.0x lower recall at confidence 0.25).
+
+### `drowningpackage` temporal behaviour scorer
+
+The package also contains the 4-class behaviour GRU (`behavior_gru.onnx` /
+`behavior_gru.pt`) and temporal rules used by the app. **There is no labelled
+video/track-level evaluation set in the repository**, so accuracy, precision,
+recall and F1 for "drowning behaviour" cannot be measured. Any end-to-end
+"is it better?" claim would be unverifiable.
+
+What was verified:
+
+- `python -m pytest tests/test_models_integration.py -q` -> **8 passed**.
+- Deterministic synthetic scenario checks with
+  `DrowningPackageClassifier(mode=...)`, 6 s windows at 5 FPS (package alert
+  threshold `thr = 0.6`, `persist = 4`):
+
+| Synthetic scenario | GRU distress prob | Rule score | Fused score |
+| --- | ---: | ---: | ---: |
+| Steady swimmer moving across frame | 0.001 | 0.000 | 0.000 |
+| Fast swimmer | 0.003 | 0.000 | 0.001 |
+| Treading with small drift | 0.003 | 0.580 | 0.291 |
+| Passive float, nearly still | 0.001 | 0.396 | 0.198 |
+| Stationary thrashing with missed frames | 0.237 | 0.987 | 0.612 |
+| Stationary thrashing next to an object | 0.155 | 0.000 | 0.000 |
+
+This is a sanity/behaviour check, not accuracy on real footage. On the
+stationary-thrashing case the fused score crosses 0.6 only because of the
+rule term; the GRU probability alone (0.237) is below the 0.6 alert threshold.
+Near-object gating suppresses the score as designed.
+
+Important: the app's default config already runs this same temporal package
+in `fused` mode (`use_drowning_package: true`,
+`drowning_package_mode: fused`) with the production COCO detector. Therefore
+"default model vs drowning package" is not a clean either/or comparison:
+the temporal package is already part of the default pipeline, while switching
+to the package's bundled detector would make person detection far worse.
+
+## 7. Overall interpretation and missing evidence
 
 1. The working default detector is usable as a person-proposal stage, but its
    standalone accuracy on the only local labelled test set is modest:
