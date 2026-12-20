@@ -1,0 +1,183 @@
+{
+  "images": 156,
+  "gt_boxes": 477,
+  "detections": 6376,
+  "ap50": 0.2873,
+  "ap75": 0.0446,
+  "map50_95": 0.0977,
+  "ap_by_iou": {
+    "0.5": 0.2873,
+    "0.55": 0.2212,
+    "0.6": 0.1739,
+    "0.65": 0.1357,
+    "0.7": 0.0788,
+    "0.75": 0.0446,
+    "0.8": 0.0172,
+    "0.85": 0.0086,
+    "0.9": 0.005,
+    "0.95": 0.005
+  },
+  "best_f1_threshold": 0.3766,
+  "best_f1": 0.4334,
+  "operating_points": [
+    {
+      "threshold": 0.1,
+      "tp": 275,
+      "fp": 2620,
+      "fn": 202,
+      "precision": 0.095,
+      "recall": 0.5765,
+      "f1": 0.1631,
+      "accuracy": 0.0888,
+      "image_accuracy": 0.0385,
+      "images_perfect": 6
+    },
+    {
+      "threshold": 0.15,
+      "tp": 251,
+      "fp": 1419,
+      "fn": 226,
+      "precision": 0.1503,
+      "recall": 0.5262,
+      "f1": 0.2338,
+      "accuracy": 0.1324,
+      "image_accuracy": 0.1026,
+      "images_perfect": 16
+    },
+    {
+      "threshold": 0.2,
+      "tp": 236,
+      "fp": 830,
+      "fn": 241,
+      "precision": 0.2214,
+      "recall": 0.4948,
+      "f1": 0.3059,
+      "accuracy": 0.1806,
+      "image_accuracy": 0.1667,
+      "images_perfect": 26
+    },
+    {
+      "threshold": 0.25,
+      "tp": 220,
+      "fp": 496,
+      "fn": 257,
+      "precision": 0.3073,
+      "recall": 0.4612,
+      "f1": 0.3688,
+      "accuracy": 0.2261,
+      "image_accuracy": 0.2179,
+      "images_perfect": 34
+    },
+    {
+      "threshold": 0.3,
+      "tp": 204,
+      "fp": 322,
+      "fn": 273,
+      "precision": 0.3878,
+      "recall": 0.4277,
+      "f1": 0.4068,
+      "accuracy": 0.2553,
+      "image_accuracy": 0.2372,
+      "images_perfect": 37
+    },
+    {
+      "threshold": 0.35,
+      "tp": 192,
+      "fp": 240,
+      "fn": 285,
+      "precision": 0.4444,
+      "recall": 0.4025,
+      "f1": 0.4224,
+      "accuracy": 0.2678,
+      "image_accuracy": 0.2628,
+      "images_perfect": 41
+    },
+    {
+      "threshold": 0.4,
+      "tp": 174,
+      "fp": 180,
+      "fn": 303,
+      "precision": 0.4915,
+      "recall": 0.3648,
+      "f1": 0.4188,
+      "accuracy": 0.2648,
+      "image_accuracy": 0.2885,
+      "images_perfect": 45
+    },
+    {
+      "threshold": 0.5,
+      "tp": 134,
+      "fp": 117,
+      "fn": 343,
+      "precision": 0.5339,
+      "recall": 0.2809,
+      "f1": 0.3681,
+      "accuracy": 0.2256,
+      "image_accuracy": 0.2821,
+      "images_perfect": 44
+    },
+    {
+      "threshold": 0.6,
+      "tp": 91,
+      "fp": 64,
+      "fn": 386,
+      "precision": 0.5871,
+      "recall": 0.1908,
+      "f1": 0.288,
+      "accuracy": 0.1682,
+      "image_accuracy": 0.2692,
+      "images_perfect": 42
+    },
+    {
+      "threshold": 0.7,
+      "tp": 47,
+      "fp": 34,
+      "fn": 430,
+      "precision": 0.5802,
+      "recall": 0.0985,
+      "f1": 0.1685,
+      "accuracy": 0.092,
+      "image_accuracy": 0.2115,
+      "images_perfect": 33
+    },
+    {
+      "threshold": 0.8,
+      "tp": 18,
+      "fp": 6,
+      "fn": 459,
+      "precision": 0.75,
+      "recall": 0.0377,
+      "f1": 0.0719,
+      "accuracy": 0.0373,
+      "image_accuracy": 0.109,
+      "images_perfect": 17
+    }
+  ],
+  "name": "dfine_water",
+  "model": "models/best",
+  "load_seconds": 28.496,
+  "latency_seconds": {
+    "mean": 0.8959,
+    "median": 0.7552,
+    "p95": 1.4846,
+    "min": 0.4221,
+    "max": 1.513,
+    "throughput_img_s": 1.116
+  },
+  "per_class_recall": {
+    "drowning": {
+      "gt_boxes": 151,
+      "0.2": 0.4901,
+      "0.25": 0.4834,
+      "0.35": 0.457,
+      "0.5": 0.3709
+    },
+    "swimming": {
+      "gt_boxes": 326,
+      "0.2": 0.4969,
+      "0.25": 0.4509,
+      "0.35": 0.3773,
+      "0.5": 0.2393
+    }
+  }
+}

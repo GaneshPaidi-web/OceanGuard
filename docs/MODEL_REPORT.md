@@ -3,8 +3,9 @@
 Measured on 2026-12-20 on the local Windows CPU environment (Python 3.12,
 ONNX Runtime 1.26.0, PyTorch 2.10.0+cpu, Transformers 5.12.0; no CUDA).
 Raw evaluation output is saved in
-[`model_metrics_coco.json`](model_metrics_coco.json) and
-[`model_metrics_dfine_swimmer.json`](model_metrics_dfine_swimmer.json).
+[`model_metrics_coco.json`](model_metrics_coco.json),
+[`model_metrics_dfine_swimmer.json`](model_metrics_dfine_swimmer.json) and
+[`model_metrics_dfine_water.json`](model_metrics_dfine_water.json).
 
 > **Important:** no training logs, training curves, or training-set metrics
 > were shipped with this project. The numbers below are **independent test-set
@@ -296,7 +297,58 @@ in `fused` mode (`use_drowning_package: true`,
 the temporal package is already part of the default pipeline, while switching
 to the package's bundled detector would make person detection far worse.
 
-## 7. Overall interpretation and missing evidence
+## 7. Fine-tuned water-scene detector (`models/best`)
+
+`models/best` is the HuggingFace D-FINE-S (`DFineForObjectDetection`) model
+produced by the Colab pipeline in `tools/colab/finetune_dfine_hf.py`: one
+class `person` (`id2label {"0": "person"}`), 640x640 input, 41 MB
+`model.safetensors`, trained on the Roboflow
+`drowning-detection/person-detection-in-water` dataset. It was evaluated on
+the same labelled splits (156-image / 477-box test split and the 157-image /
+211-box validation split) against the default detector, using
+`tools/evaluate_pose_models.py`. Raw test metrics are in
+[`model_metrics_dfine_water.json`](model_metrics_dfine_water.json).
+
+Held-out `models/pose/test` (156 images, 477 boxes):
+
+| Metric | Default `dfine_s_coco.onnx` | Fine-tuned `models/best` |
+| --- | ---: | ---: |
+| AP@0.50 | 0.2841 | **0.2873** |
+| AP@0.75 | 0.0436 | **0.0446** |
+| mAP@0.50:0.95 | 0.0944 | **0.0977** |
+| Best F1 (at its threshold) | 0.4079 @ 0.3518 | **0.4334 @ 0.3766** |
+| Accuracy @ conf 0.35 | 0.2561 | **0.2678** |
+| Precision / Recall / F1 @ conf 0.35 | 0.4225 / 0.3941 / 0.4078 | **0.4444 / 0.4025 / 0.4224** |
+| Image accuracy @ conf 0.35 | **0.3141** (49/156) | 0.2628 (41/156) |
+| `drowning` recall @ conf 0.35 | 0.3510 (53/151) | **0.4570 (69/151)** |
+| `swimming` recall @ conf 0.35 | **0.4141 (135/326)** | 0.3773 (123/326) |
+
+Held-out `models/pose/valid` (157 images, 211 boxes):
+
+| Metric | Default `dfine_s_coco.onnx` | Fine-tuned `models/best` |
+| --- | ---: | ---: |
+| AP@0.50 | 0.2863 | **0.2910** |
+| AP@0.75 | 0.0645 | **0.0702** |
+| mAP@0.50:0.95 | 0.1036 | **0.1170** |
+| Best F1 | **0.4423** | 0.4377 |
+| Precision / Recall / F1 @ conf 0.35 | **0.4260** / 0.4502 / **0.4378** | 0.3266 / **0.4597** / 0.3819 |
+
+**Verdict: do not switch the default detector.** The fine-tuned model is
+only marginally ahead on average precision (+0.003 AP@0.50 on test, +0.005 on
+valid) and its F1 is mixed: it wins on the test split (+0.025 best F1) but
+loses on the validation split, where precision drops from 0.426 to 0.327 at
+confidence 0.35 and F1 falls from 0.438 to 0.382. On the test split it also
+gets fewer images fully correct (41/156 vs 49/156) while recovering more
+`drowning` boxes (69/151 vs 53/151) but fewer `swimming` boxes (123/326 vs
+135/326). With only 156/157
+images the differences are within plausible run-to-run noise and do not
+establish a clear win. In addition, the fine-tune predicts only `person`,
+so it loses the COCO `boat` / `jetski` / `surfboard` outputs the app uses for
+platform exclusion and geofence filtering. It can be tried experimentally
+with `DFINE_ONNX=models/best`; the production default stays
+`models/dfine_s_coco.onnx`.
+
+## 8. Overall interpretation and missing evidence
 
 1. The working default detector is usable as a person-proposal stage, but its
    standalone accuracy on the only local labelled test set is modest:
