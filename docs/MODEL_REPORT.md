@@ -119,6 +119,26 @@ the long-distance, small-person challenge described in the README.
 - Latency is measured per image around preprocessing + detection on CPU and
   excludes model load time.
 
+### Reproducing these measurements
+
+The exact script used for the numbers below is
+`tools/evaluate_pose_models.py`. It uses the project's real detection pipeline
+and accepts either an ONNX file or a HuggingFace D-FINE directory:
+
+```bash
+python tools/evaluate_pose_models.py \
+    --model models/dfine_s_coco.onnx --name coco \
+    --out docs/model_metrics_coco.json
+
+python tools/evaluate_pose_models.py \
+    --model models/dfine_swimmer --name dfine_swimmer \
+    --out docs/model_metrics_dfine_swimmer.json
+```
+
+Add `--limit 10` for a quick smoke test. Predictions are also written next to
+the metrics file as `*.preds.json`. Set `--min-conf` to change the lowest
+confidence kept for threshold-independent AP.
+
 ## 4. Measured accuracy - default production detector (COCO D-FINE-S)
 
 ### Threshold-independent metrics

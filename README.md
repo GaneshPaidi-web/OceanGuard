@@ -653,6 +653,23 @@ Measured dataset statistics and detector accuracy on the local pose test split
 are in [`docs/MODEL_REPORT.md`](docs/MODEL_REPORT.md) (raw JSON in
 `docs/model_metrics_coco.json` and `docs/model_metrics_dfine_swimmer.json`).
 
+Reproduce the detector accuracy numbers from `docs/MODEL_REPORT.md` on the
+local pose test split (both ONNX files and fine-tuned `dfine_swimmer` dirs):
+
+```powershell
+python tools/evaluate_pose_models.py `
+  --model models/dfine_s_coco.onnx --name coco `
+  --out docs/model_metrics_coco.json
+
+python tools/evaluate_pose_models.py `
+  --model models/dfine_swimmer --name dfine_swimmer `
+  --out docs/model_metrics_dfine_swimmer.json
+```
+
+Reports AP@0.5, AP@0.75, mAP@0.5:0.95, best F1, per-threshold
+precision/recall/F1/accuracy, per-class recall, and CPU latency. Add
+`--limit 10` for a quick run.
+
 Detector (COCO JSON or YOLO-format labels):
 
 ```powershell
