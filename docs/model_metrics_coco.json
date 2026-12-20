@@ -1,0 +1,183 @@
+{
+  "images": 156,
+  "gt_boxes": 477,
+  "detections": 2992,
+  "ap50": 0.2841,
+  "ap75": 0.0436,
+  "map50_95": 0.0944,
+  "ap_by_iou": {
+    "0.5": 0.2841,
+    "0.55": 0.2206,
+    "0.6": 0.1609,
+    "0.65": 0.1034,
+    "0.7": 0.0719,
+    "0.75": 0.0436,
+    "0.8": 0.0309,
+    "0.85": 0.0182,
+    "0.9": 0.0106,
+    "0.95": 0.0001
+  },
+  "best_f1_threshold": 0.3518,
+  "best_f1": 0.4079,
+  "operating_points": [
+    {
+      "threshold": 0.1,
+      "tp": 246,
+      "fp": 1708,
+      "fn": 231,
+      "precision": 0.1259,
+      "recall": 0.5157,
+      "f1": 0.2024,
+      "accuracy": 0.1126,
+      "image_accuracy": 0.1987,
+      "images_perfect": 31
+    },
+    {
+      "threshold": 0.15,
+      "tp": 240,
+      "fp": 1175,
+      "fn": 237,
+      "precision": 0.1696,
+      "recall": 0.5031,
+      "f1": 0.2537,
+      "accuracy": 0.1453,
+      "image_accuracy": 0.2628,
+      "images_perfect": 41
+    },
+    {
+      "threshold": 0.2,
+      "tp": 231,
+      "fp": 774,
+      "fn": 246,
+      "precision": 0.2299,
+      "recall": 0.4843,
+      "f1": 0.3117,
+      "accuracy": 0.1847,
+      "image_accuracy": 0.2949,
+      "images_perfect": 46
+    },
+    {
+      "threshold": 0.25,
+      "tp": 216,
+      "fp": 534,
+      "fn": 261,
+      "precision": 0.288,
+      "recall": 0.4528,
+      "f1": 0.3521,
+      "accuracy": 0.2136,
+      "image_accuracy": 0.3013,
+      "images_perfect": 47
+    },
+    {
+      "threshold": 0.3,
+      "tp": 202,
+      "fp": 377,
+      "fn": 275,
+      "precision": 0.3489,
+      "recall": 0.4235,
+      "f1": 0.3826,
+      "accuracy": 0.2365,
+      "image_accuracy": 0.3013,
+      "images_perfect": 47
+    },
+    {
+      "threshold": 0.35,
+      "tp": 188,
+      "fp": 257,
+      "fn": 289,
+      "precision": 0.4225,
+      "recall": 0.3941,
+      "f1": 0.4078,
+      "accuracy": 0.2561,
+      "image_accuracy": 0.3141,
+      "images_perfect": 49
+    },
+    {
+      "threshold": 0.4,
+      "tp": 167,
+      "fp": 200,
+      "fn": 310,
+      "precision": 0.455,
+      "recall": 0.3501,
+      "f1": 0.3957,
+      "accuracy": 0.2467,
+      "image_accuracy": 0.2949,
+      "images_perfect": 46
+    },
+    {
+      "threshold": 0.5,
+      "tp": 130,
+      "fp": 105,
+      "fn": 347,
+      "precision": 0.5532,
+      "recall": 0.2725,
+      "f1": 0.3652,
+      "accuracy": 0.2234,
+      "image_accuracy": 0.2628,
+      "images_perfect": 41
+    },
+    {
+      "threshold": 0.6,
+      "tp": 93,
+      "fp": 54,
+      "fn": 384,
+      "precision": 0.6327,
+      "recall": 0.195,
+      "f1": 0.2981,
+      "accuracy": 0.1751,
+      "image_accuracy": 0.2372,
+      "images_perfect": 37
+    },
+    {
+      "threshold": 0.7,
+      "tp": 48,
+      "fp": 28,
+      "fn": 429,
+      "precision": 0.6316,
+      "recall": 0.1006,
+      "f1": 0.1736,
+      "accuracy": 0.095,
+      "image_accuracy": 0.1923,
+      "images_perfect": 30
+    },
+    {
+      "threshold": 0.8,
+      "tp": 31,
+      "fp": 11,
+      "fn": 446,
+      "precision": 0.7381,
+      "recall": 0.065,
+      "f1": 0.1195,
+      "accuracy": 0.0635,
+      "image_accuracy": 0.1667,
+      "images_perfect": 26
+    }
+  ],
+  "name": "coco",
+  "model": "models/dfine_s_coco.onnx",
+  "load_seconds": 5.409,
+  "latency_seconds": {
+    "mean": 0.861,
+    "median": 0.7703,
+    "p95": 1.4303,
+    "min": 0.5259,
+    "max": 7.4195,
+    "throughput_img_s": 1.161
+  },
+  "per_class_recall": {
+    "drowning": {
+      "gt_boxes": 151,
+      "0.2": 0.4305,
+      "0.25": 0.3907,
+      "0.35": 0.351,
+      "0.5": 0.2715
+    },
+    "swimming": {
+      "gt_boxes": 326,
+      "0.2": 0.5092,
+      "0.25": 0.4816,
+      "0.35": 0.4141,
+      "0.5": 0.273
+    }
+  }
+}

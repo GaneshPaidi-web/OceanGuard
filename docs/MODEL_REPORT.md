@@ -1,0 +1,203 @@
+# OceanGuard AI - Model and Dataset Report
+
+Measured on 2026-12-20 on the local Windows CPU environment (Python 3.12,
+ONNX Runtime 1.26.0, PyTorch 2.10.0+cpu, Transformers 5.12.0; no CUDA).
+Raw evaluation output is saved in
+[`model_metrics_coco.json`](model_metrics_coco.json) and
+[`model_metrics_dfine_swimmer.json`](model_metrics_dfine_swimmer.json).
+
+> **Important:** no training logs, training curves, or training-set metrics
+> were shipped with this project. The numbers below are **independent test-set
+> measurements**, not training accuracy.
+
+## 1. Runtime models
+
+| Role | Path | Details | Size |
+| --- | --- | --- | --- |
+| **Default person detector** | `models/dfine_s_coco.onnx` (+ `.onnx.data`) | D-FINE-S, COCO-pretrained, 10.35M initializer parameters, input 640x640, 300 queries; person class = COCO class 0 | 82.96 MB total |
+| Optional fine-tuned detector | `models/dfine_swimmer/` | D-FINE (HGNetv2 backbone), 10.25M parameters, 5 classes: boat, swimmer, buoy, jetski, life_saving_appliances | 39.21 MB |
+| Pose | `models/pose_landmarker_lite.task` | MediaPipe pose landmarker | 5.51 MB |
+| Box super-resolution | `models/superres/ESPCN_x2.pb` | 2x ESPCN upscaler | 0.08 MB |
+| Temporal behaviour | `models/drowningpackage/behavior_gru.pt` / `behavior_gru.onnx` (+ `.data`) | 4 behaviour classes: normal_swimming, treading_floating, playing_wading, distress_drowning | ~0.9 MB total |
+| Optional learned risk calibration | `models/risk_model.pkl` | Small gradient-boosted track-risk calibrator | 0.05 MB |
+
+`models/dfine_swimmer` is **not** the active default: `configs/pipeline.yaml`
+and `configs/cameras/shore.yaml` point at `models/dfine_s_coco.onnx`.
+`models/drowningpackage/dfine_swimmer/model.safetensors` is a byte-identical
+copy of `models/dfine_swimmer/model.safetensors` (same SHA-256).
+
+### Training data provenance
+
+- **Production detector (`models/dfine_s_coco.onnx`)**: standard COCO-pretrained
+  D-FINE-S checkpoint. Its upstream training data is the public COCO dataset
+  (about 118k train / 5k val images, 80 object classes). That dataset is not
+  bundled here and was not re-downloaded for this report.
+- **Optional `dfine_swimmer` checkpoint**: the repository contains **no dataset
+  card, training split, annotation file, or validation report** for these
+  weights. Its class names (boat/swimmer/buoy/jetski/life_saving_appliances)
+  do not match the local `drowning`/`swimming` pose dataset, so its actual
+  training set and training accuracy cannot be verified from this repository.
+- **Temporal behaviour/risk models**: no labelled track-level evaluation set
+  was present either, so no verified end-to-end drowning accuracy can be
+  reported from existing artifacts.
+
+## 2. Available labelled dataset (`models/pose`)
+
+This is the only labelled image dataset present locally. It is in Roboflow
+COCO format and is excluded by `.gitignore` (`models/pose/`), so raw images
+are **not** on GitHub. Local size: 40.36 MB (1,127 files).
+
+- **Source:** Roboflow Universe, "Lifeguarding w/ Yolov10 - v46 Current No
+  Augmentation 08-13", exported 2024-10-20.
+- **URL:** https://universe.roboflow.com/lifeguarding-project/lifeguarding-w-yolov10
+- **License:** CC BY 4.0
+- **Pre-processing:** auto-orientation, EXIF stripping, resized to fit 640x640.
+- **Effective classes:** 2 annotated classes - `drowning` (category id 1) and
+  `swimming` (category id 2). Category id 0 is also named `drowning` in the
+  JSON but has no annotations.
+
+### Splits and class distribution
+
+| Split | Images | Images % | Boxes | Boxes % | drowning boxes | swimming boxes | Mean boxes/image | Max boxes/image |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| train | 809 | 72.1% | 3,504 | 83.6% | 783 | 2,721 | 4.33 | 48 |
+| valid | 157 | 14.0% | 211 | 5.0% | 134 | 77 | 1.34 | 18 |
+| test | 156 | 13.9% | 477 | 11.4% | 151 | 326 | 3.06 | 37 |
+| **Total** | **1,122** | **100%** | **4,192** | **100%** | **1,068 (25.5%)** | **3,124 (74.5%)** | **3.74** | **48** |
+
+Every image in all three splits has at least one bounding box. Median
+boxes/image is 1 in each split; the mean is pulled up by crowded images.
+
+### Box statistics (all 4,192 boxes)
+
+| Statistic | Value |
+| --- | ---: |
+| Mean box area | 16,591.7 px2 |
+| Median box area | 837.0 px2 |
+| Min / max box area | 56 / 343,940 px2 |
+| Small boxes (< 32x32 px) | 2,260 (53.9%) |
+| Medium boxes (32x32 to 96x96 px) | 1,057 (25.2%) |
+| Large boxes (>= 96x96 px) | 875 (20.9%) |
+
+Most objects are small (roughly head/person-at-distance scale), which matches
+the long-distance, small-person challenge described in the README.
+
+### Image resolutions
+
+- 640x640: 664 images (59.2%)
+- 640x360: 211 images (18.8%)
+- 362x640: 49 images (4.4%)
+- Other fitted resolutions: 198 images (17.6%)
+
+### Data-quality notes
+
+- Two pairs of byte-identical images exist **within** splits (one pair in
+  train, one in valid; 4 files total). No duplicate was found across train,
+  valid, and test.
+  - `train/test1-2-_mp4-9_jpg.rf.bcc09cdb6a96e663e12e266077e22d61.jpg` =
+    `train/video6_mp4-9_jpg.rf.c40defbdabb69b93cfc7b938f6d1ea7e.jpg`
+  - `valid/ddd_png_jpg.rf.c8061cfd34b2da3f90e9dd9c22777e3a.jpg` =
+    `valid/ddd_png_jpg.rf.e64dd1343ebfb2c3f7465eddf2a6e83a.jpg`
+- The valid split is class-imbalanced toward drowning (134 vs 77); train and
+  test are majority swimming.
+
+## 3. Test methodology
+
+- Evaluation set: `models/pose/test` - 156 images, 477 ground-truth boxes.
+- Both `drowning` and `swimming` boxes are treated as "person" for detector
+  evaluation (the detector is class-agnostic for person detection).
+- Inference uses the project's real `DetectionPipeline` up to the detection
+  step: scene preprocessing, tiled D-FINE inference, NMS, no TTA, no water
+  mask, distance-adaptive thresholds disabled. Detections down to confidence
+  0.05 were retained for threshold-independent AP.
+- Matching: confidence-ranked greedy matching at IoU >= 0.50 (0.50:0.95 for
+  mAP). AP uses 101-point recall interpolation.
+- `Precision = TP/(TP+FP)`, `Recall = TP/(TP+FN)`,
+  `F1 = 2PR/(P+R)`, `Accuracy = TP/(TP+FP+FN)` (not a standard detection
+  metric, included for readability), and `Image accuracy` = fraction of images
+  with neither a false positive nor a false negative at the given threshold.
+- Latency is measured per image around preprocessing + detection on CPU and
+  excludes model load time.
+
+## 4. Measured accuracy - default production detector (COCO D-FINE-S)
+
+### Threshold-independent metrics
+
+| Metric | Value |
+| --- | ---: |
+| AP@0.50 | **0.2841** |
+| AP@0.75 | 0.0436 |
+| mAP@0.50:0.95 | **0.0944** |
+| Best F1 | **0.4079 at confidence 0.3518** |
+
+### Operating points (IoU 0.50)
+
+| Confidence rule | TP | FP | FN | Precision | Recall | F1 | Accuracy | Image accuracy | Perfect images |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fixed 0.25 | 216 | 534 | 261 | 0.2880 | 0.4528 | 0.3521 | 0.2136 | 0.3013 | 47 / 156 |
+| **fixed 0.35** | **188** | **257** | **289** | **0.4225** | **0.3941** | **0.4078** | **0.2561** | **0.3141** | **49 / 156** |
+| fixed 0.45 | 148 | 145 | 329 | 0.5051 | 0.3103 | 0.3844 | 0.2379 | 0.3013 | 47 / 156 |
+| fixed 0.50 | 130 | 105 | 347 | 0.5532 | 0.2725 | 0.3652 | 0.2234 | 0.2628 | 41 / 156 |
+| app default adaptive* | 211 | 728 | 266 | 0.2247 | 0.4423 | 0.2980 | 0.1751 | 0.2628 | 41 / 156 |
+
+\* Adaptive rule from `configs/pipeline.yaml`: near threshold 0.45, far
+threshold 0.20, with box-height/frame-height breakpoints 0.12 and 0.28.
+The adaptive rule raises recall slightly but produces many low-confidence
+false positives before downstream pose/risk filtering.
+
+### Recall by labelled class
+
+| Ground-truth class | Boxes | Recall @ 0.25 | Recall @ 0.35 |
+| --- | ---: | ---: | ---: |
+| drowning | 151 | 0.3907 | 0.3510 |
+| swimming | 326 | 0.4816 | 0.4141 |
+
+### Speed / size
+
+| Metric | Value |
+| --- | ---: |
+| Model load time | 5.41 s |
+| Mean latency per image | 0.861 s |
+| Median latency | 0.770 s |
+| 95th percentile latency | 1.430 s |
+| Max latency (includes warm-up outlier) | 7.420 s |
+| Throughput | 1.16 images/s (CPU) |
+
+## 5. Measured accuracy - optional `dfine_swimmer` checkpoint
+
+Evaluated with the identical 156-image / 477-box test split, preprocessing,
+and matching method. This checkpoint is **not** wire-compatible with the
+COCO class layout without remapping, and its person label is `swimmer`.
+
+| Metric | Value |
+| --- | ---: |
+| AP@0.50 | 0.0125 |
+| AP@0.75 | 0.0011 |
+| mAP@0.50:0.95 | 0.0041 |
+| Best F1 | 0.0747 at confidence 0.2623 |
+| At 0.25: TP / FP / FN | 36 / 487 / 441 |
+| At 0.25: Precision / Recall / F1 | 0.0688 / 0.0755 / 0.0720 |
+| At 0.25: Accuracy / image accuracy | 0.0373 / 0.0321 |
+| Recall @ 0.25: drowning / swimming | 0.0795 / 0.0736 |
+
+Speed: model load 39.10 s; mean latency 1.316 s/image (median 1.272 s, p95
+1.514 s, throughput 0.76 images/s on CPU).
+
+**Conclusion:** the optional `dfine_swimmer` weights should not be treated as
+a validated replacement for the default detector. They perform poorly on this
+independent labelled test set, and their training provenance/metrics are
+missing. If they are intended for production, retrain/re-validate them on a
+matching labelled dataset and record a proper model card.
+
+## 6. Overall interpretation and missing evidence
+
+1. The working default detector is usable as a person-proposal stage, but its
+   standalone accuracy on the only local labelled test set is modest:
+   AP@0.50 = 0.284, best F1 = 0.408. Downstream water/pose/risk filters are
+   therefore essential and should be evaluated separately.
+2. The large share of small boxes (53.9%) is a likely contributor to missed
+   detections; tiled inference helps but does not eliminate the gap.
+3. No quantitative training accuracy, validation curves, confusion matrices
+   for the temporal behaviour model, or end-to-end drown-event precision/recall
+   are available in the repository. Adding a labelled track-level dataset and
+   training logs is required to report those numbers honestly.

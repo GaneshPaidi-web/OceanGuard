@@ -649,6 +649,10 @@ train → export → save to Drive) on a free Colab GPU.
 
 ## Evaluation
 
+Measured dataset statistics and detector accuracy on the local pose test split
+are in [`docs/MODEL_REPORT.md`](docs/MODEL_REPORT.md) (raw JSON in
+`docs/model_metrics_coco.json` and `docs/model_metrics_dfine_swimmer.json`).
+
 Detector (COCO JSON or YOLO-format labels):
 
 ```powershell
