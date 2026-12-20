@@ -200,9 +200,16 @@ Runtime models expected in `models/`:
 
 | File | Purpose |
 | --- | --- |
-| `dfine_s_coco.onnx` | D-FINE-S person detector |
-| `pose_landmarker_lite.task` | MediaPipe pose |
-| `risk_model.pkl` | *optional* learned risk calibration |
+| `models/dfine_s_coco.onnx` (+ `.onnx.data`) | D-FINE-S detector (person, boat, surfboard, ...) |
+| `yolo11s.pt` (project root or `YOLO_MODEL` path) | **Required** second ensemble member (Ultralytics YOLO) |
+| `models/pose_landmarker_lite.task` | MediaPipe pose |
+| `models/risk_model.pkl` | *optional* learned risk calibration |
+
+The D-FINE + YOLO ensemble is required and always on. On a fresh checkout,
+install `ultralytics` (already listed in `requirements.txt`); if `yolo11s.pt`
+is absent, Ultralytics downloads it automatically when the filename is left as
+the bare default. For offline deployments, place `yolo11s.pt` in the project
+root or point `YOLO_MODEL` at a local checkpoint.
 
 Install:
 
@@ -346,6 +353,11 @@ Environment variables override the file:
 | `SAMPLE_FPS` | `2` | analysis frame rate |
 | `BATCH_SIZE` | `8` | ONNX tile batch |
 | `ENABLE_TTA` | `0` | flip TTA |
+| `YOLO_MODEL` | `yolo11s.pt` | Ultralytics checkpoint for the required D-FINE + YOLO ensemble; point at a fine-tuned checkpoint with a `drowning` class to enable direct drowning detection |
+| `YOLO_CONF` | `0.05` | raw YOLO detection floor before the ensemble merge |
+| `YOLO_IMGSZ` | `640` | YOLO inference image size |
+| `YOLO_DEVICE` | auto | `cpu`, `0`, `cuda:0`, ... (empty = CUDA if available, else CPU) |
+| `YOLO_DROWNING_ALERT_CONF` | `0.60` | confidence at which a custom YOLO `drowning`/`struggling`/`distress` class directly escalates risk to `DROWNING` (`0` disables escalation, cue is still logged) |
 | `STREAM_SOURCE` | `""` | RTSP URL, video path or camera index |
 | `MAX_UPLOAD_MB` | `500` | upload limit |
 | `HOST` / `PORT` | `127.0.0.1` / `5000` | server bind |
@@ -365,6 +377,47 @@ python app.py
 > (~`0.22`–`0.32` on the bundled beach clip), so a `0.55` threshold detects
 > nothing. Use `DFINE_ONNX=models/dfine_swimmer` with `DFINE_CONF=0.25`, or
 > retrain/recalibrate that model before raising the threshold.
+
+### Required D-FINE + YOLO ensemble (including drowning)
+
+The production pipeline does not run D-FINE alone. Every frame runs both
+D-FINE-S and Ultralytics YOLO, then merges the results:
+
+- **Person boxes** are fused by agreement probability: pairs with IoU >= 0.50
+  get `1 - (1 - s_dfine) * (1 - s_yolo)` and a confidence-weighted box;
+  unmatched YOLO boxes are kept at `0.8x` their score (or `1.0x` for a custom
+  `drowning` class). The merged boxes then pass the normal fixed
+  (`detector.conf`) or distance-adaptive (`conf_far` / `conf` / ratios)
+  threshold. Both members run at the low raw floor (`YOLO_CONF`, default
+  `0.05`) before the merge.
+- **Ships / boats / platforms** (`boat`, `ship`, `vessel`, `surfboard`,
+  `jetski`, `kayak`, `raft`, `platform`, ...) are unioned from both detectors
+  (NMS IoU 0.50) and used for geofence passenger exclusion and near-object
+  context. YOLO classes are mapped by name, so custom checkpoints work.
+- **YOLO drowning class**: a custom-trained YOLO checkpoint whose class names
+  contain `drowning`, `struggling`, or `distress` is treated as a person box
+  carrying a direct drowning score. When that score reaches
+  `yolo_drowning_alert_conf` (default `0.60`), the track's risk level is
+  escalated to `DROWNING` and the reason/cue is logged in results and CSV.
+- **Stock `yolo11s.pt` is COCO-pretrained only**: it has no `drowning` class,
+  so it contributes person/boat/surfboard detections and fusion only. To let
+  YOLO itself detect drowning, fine-tune it on the labelled `models/pose`
+  data (`drowning` 783 train boxes, `swimming` 2721) with:
+
+  ```powershell
+  python tools/colab/prepare_yolo_drowning_dataset.py `
+      --data-dir models/pose --out datasets/yolo_drowning
+  python tools/colab/finetune_yolo_drowning.py `
+      --data-dir models/pose --out datasets/yolo_drowning `
+      --model yolo11s.pt --epochs 60 --imgsz 640 --batch 16
+  # then use the trained checkpoint:
+  $env:YOLO_MODEL = "runs/yolo_drowning/train/weights/best.pt"
+  ```
+
+  A drowning/swimming-only fine-tune keeps platform boxes from D-FINE-S; add
+  `boat`/`ship` classes to the training data if you want platform boxes from
+  the YOLO member too. Ultralytics is AGPL-3.0 licensed; review its license
+  before redistribution.
 
 ### Long-distance vs short-distance cameras
 
@@ -760,6 +813,9 @@ blue sky is not mistaken for underwater footage.
 | Symptom | Fix |
 | --- | --- |
 | `D-FINE ONNX model not found` | Place `dfine_s_coco.onnx` in `models/` or set `DFINE_ONNX` |
+| `YOLO model not found` / `YOLO model could not be loaded` | Place `yolo11s.pt` in the project root, set `YOLO_MODEL` to a local checkpoint, or allow Ultralytics to download the bare default name |
+| `ultralytics is required` | `pip install ultralytics` (listed in `requirements.txt`); the ensemble is mandatory |
+| YOLO never reports `drowning` | Stock `yolo11s.pt` is COCO-only. Fine-tune it with `tools/colab/prepare_yolo_drowning_dataset.py` + `tools/colab/finetune_yolo_drowning.py` and set `YOLO_MODEL` to the trained `best.pt` |
 | MediaPipe model error | Place `pose_landmarker_lite.task` in `models/` or set `POSE_MODEL` |
 | Video has no audio | Expected: annotated output is video-only |
 | H.264 encode fails | Install ffmpeg or set `FFMPEG_PATH`; mp4v fallback is automatic |

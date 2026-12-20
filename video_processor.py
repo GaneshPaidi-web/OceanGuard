@@ -924,6 +924,20 @@ def main():
     parser.add_argument("--config", default=None,
                         help="YAML config (default: configs/pipeline.yaml)")
     parser.add_argument("--onnx", default=None)
+    parser.add_argument(
+        "--yolo",
+        default=None,
+        help="Ultralytics YOLO checkpoint for the required D-FINE + YOLO "
+             "ensemble (default: yolo11s.pt). Point at a fine-tuned "
+             "checkpoint with a `drowning` class to enable direct drowning "
+             "classification.",
+    )
+    parser.add_argument(
+        "--yolo-conf",
+        type=float,
+        default=None,
+        help="Raw YOLO detection floor before the ensemble merge (default 0.05)",
+    )
     parser.add_argument("--pose", default=None)
     parser.add_argument("--conf", type=float, default=None,
                         help="Near/large-person confidence. Passing this "
@@ -964,6 +978,10 @@ def main():
     kwargs = pipeline_kwargs(loaded)
     if args.onnx:
         kwargs["onnx_path"] = args.onnx
+    if args.yolo:
+        kwargs["yolo_model_path"] = args.yolo
+    if args.yolo_conf is not None:
+        kwargs["yolo_conf"] = args.yolo_conf
     if args.pose:
         kwargs["pose_model_path"] = args.pose
     if args.conf is not None:

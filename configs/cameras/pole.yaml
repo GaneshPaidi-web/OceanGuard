@@ -20,6 +20,13 @@ detector:
   overlap: 0.25
   batch_size: 8
   tta: true                  # flip TTA improves small-person recall
+  # Required D-FINE + YOLO ensemble; same weights/threshold settings as the
+  # pipeline defaults (no direct drowning alerting in this profile).
+  yolo_model: yolo11s.pt
+  yolo_conf: 0.05
+  yolo_imgsz: 640
+  yolo_device: null
+  yolo_drowning_alert_conf: 0.60
   camera_role: pole
   enable_pose: false
   classify_risk: false

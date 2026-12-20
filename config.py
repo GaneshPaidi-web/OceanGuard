@@ -12,7 +12,9 @@ Resolution order (later wins):
    ``NEAR_BOX_RATIO``, ``CAMERA_ROLE``, ``ENABLE_POSE``,
    ``CLASSIFY_RISK``, ``DROWNING_ALERTS``, ``CROSSING_CONFIRM_HITS``,
    ``POSE_MODEL``, ``SAMPLE_FPS``, ``BATCH_SIZE``, ``ENABLE_TTA``,
-   ``STREAM_SOURCE``, ``MAX_UPLOAD_MB``, ``HOST``, ``PORT``).
+   ``YOLO_MODEL``, ``YOLO_CONF``, ``YOLO_IMGSZ``, ``YOLO_DEVICE``,
+   ``YOLO_DROWNING_ALERT_CONF``, ``STREAM_SOURCE``, ``MAX_UPLOAD_MB``,
+   ``HOST``, ``PORT``).
 
 Relative paths are resolved against the project root, so the app works no
 matter which directory it is started from.
@@ -66,6 +68,17 @@ DEFAULTS: Dict[str, Any] = {
         "pose": "models/pose_landmarker_lite.task",
         "batch_size": 8,
         "tta": False,
+        # Required D-FINE + YOLO ensemble. Ultralytics YOLO runs alongside
+        # D-FINE on every frame; person boxes are fused by agreement
+        # probability and boat/ship/platform boxes are unioned for geofence
+        # exclusion. ``yolo_model`` accepts any Ultralytics checkpoint; custom
+        # classes like ``drowning`` / ``swimming`` / ``ship`` are mapped by
+        # name (stock COCO yolo11s.pt has no drowning class).
+        "yolo_model": "yolo11s.pt",
+        "yolo_conf": 0.05,
+        "yolo_imgsz": 640,
+        "yolo_device": None,  # None = auto (CUDA if available, else CPU)
+        "yolo_drowning_alert_conf": 0.60,
         "overlap": 0.18,
         "tile_w": None,
         "tile_h": None,
@@ -224,6 +237,19 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     if "BATCH_SIZE" in os.environ:
         detector["batch_size"] = int(os.environ["BATCH_SIZE"])
     detector["tta"] = _env_bool("ENABLE_TTA", bool(detector.get("tta")))
+    detector["yolo_model"] = os.environ.get(
+        "YOLO_MODEL", detector.get("yolo_model", "yolo11s.pt")
+    )
+    if "YOLO_CONF" in os.environ:
+        detector["yolo_conf"] = float(os.environ["YOLO_CONF"])
+    if "YOLO_IMGSZ" in os.environ:
+        detector["yolo_imgsz"] = int(os.environ["YOLO_IMGSZ"])
+    if "YOLO_DEVICE" in os.environ:
+        detector["yolo_device"] = os.environ["YOLO_DEVICE"] or None
+    if "YOLO_DROWNING_ALERT_CONF" in os.environ:
+        detector["yolo_drowning_alert_conf"] = float(
+            os.environ["YOLO_DROWNING_ALERT_CONF"]
+        )
     detector["superres"] = _env_bool(
         "SUPERRES", bool(detector.get("superres", False))
     )
@@ -296,6 +322,17 @@ def pipeline_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
         "overlap": detector.get("overlap", defaults.overlap),
         "batch_size": int(detector.get("batch_size", defaults.batch_size)),
         "tta": _as_bool(detector.get("tta", defaults.tta)),
+        "yolo_model_path": detector.get(
+            "yolo_model", defaults.yolo_model_path
+        ),
+        "yolo_conf": float(detector.get("yolo_conf", defaults.yolo_conf)),
+        "yolo_imgsz": int(detector.get("yolo_imgsz", defaults.yolo_imgsz)),
+        "yolo_device": detector.get("yolo_device", defaults.yolo_device) or None,
+        "yolo_drowning_alert_conf": float(
+            detector.get(
+                "yolo_drowning_alert_conf", defaults.yolo_drowning_alert_conf
+            )
+        ),
         "det_conf": float(conf_val) if conf_val is not None else None,
         "distance_adaptive": _as_bool(
             detector.get("distance_adaptive", defaults.distance_adaptive)

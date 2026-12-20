@@ -85,6 +85,7 @@ if not GEOFENCE_PATH.is_absolute():
     GEOFENCE_PATH = BASE_DIR / GEOFENCE_PATH
 ONNX_PATH = DEFAULT_PROFILE["detector"]["onnx"]
 POSE_MODEL_PATH = DEFAULT_PROFILE["detector"]["pose"]
+YOLO_MODEL_PATH = DEFAULT_PROFILE["detector"].get("yolo_model", "yolo11s.pt")
 
 
 def geofence_path_for_role(role: str):
@@ -1222,6 +1223,7 @@ def health():
         "pipeline_roles": sorted(_pipelines),
         "camera_role": DEFAULT_CAMERA_ROLE,
         "onnx": ONNX_PATH,
+        "yolo_model": YOLO_MODEL_PATH,
         "pose_model": POSE_MODEL_PATH,
         "drowning_package": DEFAULT_PROFILE["detector"].get(
             "drowning_package"

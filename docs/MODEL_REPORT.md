@@ -394,15 +394,33 @@ Observations:
   roughly a 10–15% latency increase instead of doubling runtime.
 - Caveats: only 156/157 labelled images; several merge variants were tried on
   test and the best was confirmed on valid, so treat the size of the gain as
-  preliminary. Integration would require adding an optional YOLO path and
-  merge stage to `DetectionPipeline` (not implemented yet; the app still runs
-  D-FINE-S alone). Ultralytics YOLO is AGPL-3.0 licensed.
+  preliminary. Ultralytics YOLO is AGPL-3.0 licensed.
+- **Production integration (implemented):** `DetectionPipeline` now always
+  runs D-FINE + YOLO (no optional mode), uses the `agreement_prob` merge for
+  person boxes (IoU >= 0.50 match, `1-(1-sd)(1-sy)` confidence, weighted box
+  average, unmatched YOLO x0.8, NMS 0.50), and unions platform boxes
+  (`boat`/`ship`/`surfboard`/...) from both detectors for geofence exclusion.
+  Both members run at the raw floor `yolo_conf=0.05`; the final person
+  threshold remains the configured fixed/adaptive threshold. The shipped
+  configs still use their previous thresholds (near `0.45` shore, `0.25` pole,
+  far `0.20`), so the experiment's optimal ~0.46 threshold is not hard-coded;
+  tune `detector.conf` using the end-to-end validation if needed.
+- **YOLO drowning class:** the merge logic maps Ultralytics class names, not
+  fixed COCO ids. A custom checkpoint with `drowning` / `struggling` /
+  `distress` produces person boxes with a direct `drowning_score`;
+  confidence >= `yolo_drowning_alert_conf` (default 0.60) escalates the track
+  to `DROWNING`. Stock `yolo11s.pt` has no such class, so no measured
+  drowning-class accuracy exists until a checkpoint is trained with
+  `tools/colab/prepare_yolo_drowning_dataset.py` and
+  `tools/colab/finetune_yolo_drowning.py` on `models/pose` (drowning 783 /
+  swimming 2721 train boxes; test 151 / 326). No YOLO drowning fine-tune has
+  been run in this environment, so no metrics are reported for it.
 
-**Verdict:** yes, D-FINE-S + YOLO11s can give a better detector on this
-dataset than D-FINE-S alone (and YOLO11s alone already beats it on these
-splits). Recommended next step if you want this in production: add the
-ensemble as an optional mode, keep platform-class output, and re-validate
-end-to-end latency/accuracy before switching the default.
+**Verdict:** yes, D-FINE-S + YOLO11s gives a better detector on these water
+splits than D-FINE-S alone (and YOLO11s alone beats it here). The ensemble is
+now the required production path; platform output is preserved and a
+fine-tuned YOLO checkpoint with a `drowning` class enables direct YOLO
+drowning detection without further pipeline changes.
 
 ## 9. Overall interpretation and missing evidence
 

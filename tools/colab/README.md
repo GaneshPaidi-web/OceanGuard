@@ -122,3 +122,66 @@ Approximate wall-clock for D-FINE-S, batch 8, 640x640, 10,737 train images
 - **Model weights / checkpoints stay out of git** (`*.safetensors`,
   `*.pt` are ignored); download `best/` from Drive and place it under `models/`
   locally.
+
+---
+
+## YOLO drowning fine-tune (for the required D-FINE + YOLO ensemble)
+
+The production pipeline always runs D-FINE + YOLO together. Stock
+`yolo11s.pt` is COCO-pretrained only (no `drowning` class). These two scripts
+fine-tune YOLO11 on the labelled `models/pose` set so the YOLO member can also
+output a direct `drowning` class.
+
+| File | Purpose |
+| --- | --- |
+| `prepare_yolo_drowning_dataset.py` | Converts `models/pose/{train,valid,test}/_annotations.coco.json` into Ultralytics YOLO layout (`drowning` ids 0 and 1 -> class 0, `swimming` -> class 1; writes `dataset.yaml` + summary). |
+| `finetune_yolo_drowning.py` | Fine-tunes an Ultralytics checkpoint (default `yolo11s.pt`), validates `best.pt` on the test split, and writes only the measured metrics JSON. |
+
+### Local / Colab commands
+
+```bash
+# 1. Convert COCO splits to YOLO format
+python tools/colab/prepare_yolo_drowning_dataset.py \
+    --data-dir models/pose --out datasets/yolo_drowning
+
+# 2. Train (use a GPU on Colab: Runtime -> T4/L4/A100)
+python tools/colab/finetune_yolo_drowning.py \
+    --data-dir models/pose --out /content/yolo_drowning \
+    --model yolo11s.pt --epochs 60 --imgsz 640 --batch 16 \
+    --project /content/drive/MyDrive/OceanGuard/runs \
+    --name yolo_drowning
+
+# 3. Evaluate an existing checkpoint only
+python tools/colab/finetune_yolo_drowning.py \
+    --weights /content/drive/MyDrive/OceanGuard/runs/yolo_drowning/weights/best.pt \
+    --data-yaml /content/yolo_drowning/dataset.yaml --imgsz 640
+```
+
+Dataset counts in `models/pose`: train 809 images / 3504 boxes (783 drowning,
+2721 swimming), valid 157 / 211 (134 / 77), test 156 / 477 (151 / 326). The
+duplicate `drowning` category ids 0 and 1 in the COCO JSONs are both mapped to
+YOLO class 0.
+
+### Using the trained checkpoint in OceanGuard
+
+```powershell
+$env:YOLO_MODEL = "path/to/best.pt"
+# or: python video_processor.py clip.mp4 --yolo path/to/best.pt
+```
+
+`detection_pipeline.py` maps classes by name:
+
+- `drowning` / `struggling` / `distress` -> person box with `drowning_score`;
+  when confidence >= `yolo_drowning_alert_conf` (default 0.60) the track risk
+  level is escalated to `DROWNING`.
+- `swimming` / `person` / `swimmer` -> normal person box.
+- `boat` / `ship` / `vessel` / `surfboard` / `platform` / ... -> platform box.
+
+A drowning/swimming-only fine-tune loses COCO platform classes from the YOLO
+member, but D-FINE-S still supplies `boat` / `surfboard` platform boxes for
+geofence exclusion. Add platform classes to the training set if you need them
+from YOLO too.
+
+Ultralytics is **AGPL-3.0** licensed; review its terms before redistribution.
+No YOLO drowning training run has been executed in this repository yet, so no
+drowning-class metrics are reported here.

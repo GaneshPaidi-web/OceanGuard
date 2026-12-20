@@ -4,7 +4,8 @@
 #   DFINE_ONNX, DFINE_CONF, DFINE_CONF_FAR, DISTANCE_ADAPTIVE,
 #   FAR_BOX_RATIO, NEAR_BOX_RATIO, CAMERA_ROLE, ENABLE_POSE,
 #   CLASSIFY_RISK, DROWNING_ALERTS, CROSSING_CONFIRM_HITS, POSE_MODEL,
-#   BATCH_SIZE, ENABLE_TTA, SUPERRES, SUPERRES_MODEL, SUPERRES_SCALE,
+#   BATCH_SIZE, ENABLE_TTA, YOLO_MODEL, YOLO_CONF, YOLO_IMGSZ, YOLO_DEVICE,
+#   YOLO_DROWNING_ALERT_CONF, SUPERRES, SUPERRES_MODEL, SUPERRES_SCALE,
 #   SAMPLE_FPS, MAX_UPLOAD_MB, STREAM_SOURCE, STREAM_SOURCE_SHORE,
 #   STREAM_SOURCE_POLE, HOST, PORT
 #
@@ -39,6 +40,16 @@ detector:
   pose: models/pose_landmarker_lite.task
   batch_size: 8            # tiles per ONNX call (lower on small RAM)
   tta: false               # horizontal-flip test-time augmentation (slower)
+  # Required D-FINE + YOLO ensemble (always on): YOLO runs alongside D-FINE
+  # on the same frame. Person boxes are fused and boat/ship/platform boxes
+  # are unioned. Point yolo_model at a fine-tuned checkpoint with a
+  # `drowning` class to enable direct drowning classification; the stock
+  # COCO yolo11s.pt only supplies person/boat/surfboard detections.
+  yolo_model: yolo11s.pt
+  yolo_conf: 0.05
+  yolo_imgsz: 640
+  yolo_device: null        # null = auto (CUDA if available, else CPU)
+  yolo_drowning_alert_conf: 0.60
   overlap: 0.18            # tile overlap fraction for large frames
   tile_w: null             # null = auto from frame size
   tile_h: null

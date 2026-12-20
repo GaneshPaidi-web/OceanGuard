@@ -14,6 +14,14 @@ detector:
   # gates still prevent a low-confidence person on the sand from alerting.
   conf: 0.45                 # near/large-person threshold
   distance_adaptive: true
+  # Required D-FINE + YOLO ensemble. Point yolo_model at a fine-tuned
+  # checkpoint containing a `drowning` class to enable direct drowning
+  # classification; stock yolo11s.pt is COCO-only (person/boat/surfboard).
+  yolo_model: yolo11s.pt
+  yolo_conf: 0.05
+  yolo_imgsz: 640
+  yolo_device: null
+  yolo_drowning_alert_conf: 0.60
   # Raised from 0.50: distant beachgoers at 0.50-0.60 were generating a large
   # number of false DISTRESS/DROWNING tracks on the busy beach clip.  The
   # requested drowning subjects are large/near and still clear this gate.

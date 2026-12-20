@@ -33,6 +33,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -96,10 +97,20 @@ RISK_COLORS = {
 RISK_PRIORITY = {"DROWNING": 3, "DISTRESS": 2, "NORMAL": 1, "UNKNOWN": 0}
 
 
+def _is_drowning_label(name: str) -> bool:
+    low = (name or "").lower()
+    return any(k in low for k in ("drown", "struggl", "distress"))
+
+
 def _is_person_label(name: str) -> bool:
     low = (name or "").lower()
+    if _is_drowning_label(low):
+        return False
     return (
-        any(k in low for k in ("swimmer", "floater", "person", "head", "people"))
+        any(k in low for k in (
+            "swimmer", "swimming", "floater", "person", "human", "head",
+            "people",
+        ))
         and "boat" not in low
     )
 
@@ -108,7 +119,11 @@ def _is_platform_label(name: str) -> bool:
     low = (name or "").lower()
     return any(
         k in low
-        for k in ("boat", "surfboard", "jetski", "kayak", "ship", "raft", "paddleboard")
+        for k in (
+            "boat", "surfboard", "surf board", "jetski", "jet ski", "kayak",
+            "ship", "vessel", "dinghy", "raft", "paddleboard",
+            "paddle board", "platform",
+        )
     )
 
 
@@ -559,6 +574,19 @@ class PipelineConfig:
     overlap: float = OVERLAP
     batch_size: int = 8
     tta: bool = False
+    # Mandatory D-FINE + YOLO ensemble. YOLO runs alongside D-FINE on the
+    # same frame; person boxes are fused with probabilistic agreement scoring
+    # and platform boxes (boat/ship/surfboard) are unioned for geofence
+    # exclusion. `yolo_model_path` can point at any Ultralytics checkpoint;
+    # custom classes like `drowning` / `swimming` / `ship` are mapped by name.
+    use_yolo: bool = True
+    yolo_model_path: str = "yolo11s.pt"
+    yolo_conf: float = 0.05
+    yolo_imgsz: int = 640
+    yolo_device: Optional[str] = None
+    # Confidence for a custom YOLO `drowning` class to escalate the risk level
+    # directly (0.0 disables the direct escalation; the label is still logged).
+    yolo_drowning_alert_conf: float = 0.60
     det_conf: Optional[float] = None
     # Distance-adaptive confidence: far/small boxes use ``conf_far``, near/
     # large boxes use ``det_conf``. This is opt-in at the code level; the
@@ -667,7 +695,17 @@ class DetectionPipeline:
         self._person_class_ids: set = {0}
         self._platform_class_ids: set = set(self._geofence.platform_class_ids)
         self._other_class_ids: set = set(self._geofence.platform_class_ids)
+        # YOLO ensemble state.
+        self._yolo_model = None
+        self._yolo_names: Dict[int, str] = {}
+        self._yolo_person_ids: set = set()
+        self._yolo_drowning_ids: set = set()
+        self._yolo_platform_ids: set = set()
+        self._yolo_lock = threading.Lock()
         self._session_lock = threading.Lock()
+        self._detect_pool = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="ocean-detect"
+        )
         self._scene_type = "surface"
         self._conf_threshold = CONFIDENCE_DEFAULT
         self._conf_far = float(config.conf_far)
@@ -682,6 +720,8 @@ class DetectionPipeline:
         self.alerts: List[dict] = []
 
         self._load_model(config.onnx_path)
+        if self.config.use_yolo:
+            self._load_yolo_model(config.yolo_model_path)
 
     # --------------------------------------------------
     # CAMERA MOTION ESTIMATION
@@ -793,6 +833,87 @@ class DetectionPipeline:
         self._backend = "onnx"
         print(f"[DetectionPipeline] D-FINE ONNX model loaded: {model_path}")
 
+    def _resolve_model_path(self, model_path: str) -> Path:
+        path = Path(model_path)
+        if path.exists():
+            return path
+        candidate = Path(__file__).resolve().parent / model_path
+        return candidate if candidate.exists() else path
+
+    def _load_yolo_model(self, model_path: str):
+        """Load the Ultralytics YOLO model used in the D-FINE ensemble.
+
+        The ensemble is mandatory, so a missing/broken checkpoint is a hard
+        error. A bare filename such as ``yolo11s.pt`` is handed to Ultralytics'
+        resolver (which downloads the official weights if absent); an explicit
+        local path must exist.
+        """
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError(
+                "ultralytics is required for the D-FINE + YOLO ensemble. "
+                "Install it with: pip install ultralytics"
+            ) from exc
+
+        path = self._resolve_model_path(model_path)
+        if not path.is_file():
+            explicit = Path(model_path)
+            is_bare_name = (
+                not explicit.is_absolute()
+                and explicit.parent == Path(".")
+            )
+            if not is_bare_name:
+                raise FileNotFoundError(
+                    f"YOLO model not found: {model_path}. Place the "
+                    "checkpoint in the project root or set YOLO_MODEL to a "
+                    "local checkpoint."
+                )
+
+        try:
+            model = YOLO(str(path))
+        except Exception as exc:
+            raise FileNotFoundError(
+                f"YOLO model could not be loaded: {model_path} ({exc}). "
+                "Place yolo11s.pt in the project root or set YOLO_MODEL to "
+                "a local checkpoint."
+            ) from exc
+        names = getattr(model, "names", {}) or {}
+        if isinstance(names, (list, tuple)):
+            names = {i: str(v) for i, v in enumerate(names)}
+        else:
+            names = {int(k): str(v) for k, v in dict(names).items()}
+        self._yolo_names = names
+        self._yolo_person_ids = {
+            i for i, n in names.items()
+            if _is_drowning_label(n) or _is_person_label(n)
+        }
+        self._yolo_drowning_ids = {
+            i for i, n in names.items() if _is_drowning_label(n)
+        }
+        # COCO's platform ids are 8=boat, 37=surfboard. The pole profile
+        # deliberately lists only [8] (surfboards/bodyboards are flotation
+        # aids, not exclusion platforms), so keep that distinction for YOLO
+        # models using the standard COCO names. Custom names (ship, vessel,
+        # platform, ...) are always treated as platforms.
+        coco_platform_ids = {"boat": 8, "surfboard": 37}
+        allowed_geofence_ids = set(self._geofence.platform_class_ids)
+        self._yolo_platform_ids = {
+            i for i, n in names.items()
+            if _is_platform_label(n)
+            and (
+                coco_platform_ids.get(n.strip().lower()) is None
+                or coco_platform_ids[n.strip().lower()] in allowed_geofence_ids
+            )
+        }
+        self._yolo_model = model
+        print(
+            f"[DetectionPipeline] YOLO ensemble model loaded: {path} "
+            f"(person={sorted(self._yolo_person_ids)}, "
+            f"drowning={sorted(self._yolo_drowning_ids)}, "
+            f"platform={sorted(self._yolo_platform_ids)})"
+        )
+
     # --------------------------------------------------
     # MAIN ENTRY POINT
     # --------------------------------------------------
@@ -839,6 +960,11 @@ class DetectionPipeline:
         else:
             self._conf_far = det_conf
             det_floor = det_conf
+        if self.config.use_yolo and self._yolo_model is not None:
+            # The ensemble fuses raw D-FINE and YOLO boxes before applying the
+            # final fixed/adaptive person threshold, so both members must run
+            # at the same low detection floor (matching the measured merge).
+            det_floor = min(det_floor, float(self.config.yolo_conf))
 
         curr_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         self._classifier.begin_frame(timestamp, camera_motion=camera_motion)
@@ -928,6 +1054,35 @@ class DetectionPipeline:
                     water_ratio=in_water_ratio,
                 )
 
+            # Direct `drowning` / `struggling` / `distress` class from a
+            # custom-trained YOLO checkpoint (the stock COCO YOLO11s has none).
+            # A confident class hit escalates the risk level; otherwise the
+            # label is recorded as an extra cue for the alert log.
+            yolo_drowning_score = float(
+                det.get("drowning_score", 0.0) or 0.0
+            )
+            if yolo_drowning_score > 0.0 and self.config.classify_risk:
+                clf.cues = dict(clf.cues)
+                clf.cues["yolo_drowning"] = round(yolo_drowning_score, 3)
+                clf.reasons = list(clf.reasons)
+                yolo_label = det.get("yolo_label") or "drowning"
+                clf.reasons.append(
+                    f"YOLO detector classified person as '{yolo_label}' "
+                    f"(conf {yolo_drowning_score:.2f})"
+                )
+                alert_conf = float(self.config.yolo_drowning_alert_conf)
+                if (
+                    alert_conf > 0.0
+                    and yolo_drowning_score >= alert_conf
+                    and RISK_PRIORITY.get(clf.risk_level, 0)
+                    < RISK_PRIORITY["DROWNING"]
+                ):
+                    clf.risk_level = "DROWNING"
+                    clf.score = max(float(clf.score), yolo_drowning_score)
+                    clf.confidence = max(
+                        float(clf.confidence), yolo_drowning_score
+                    )
+
             # Upward level transition = event (used by the alert log).
             previous = self._last_levels.get(track_id, "UNKNOWN")
             risk_event = (
@@ -1005,6 +1160,13 @@ class DetectionPipeline:
                 "features": dict(clf.features),
                 "scene_type": pre.scene_type,
                 "source": det.get("source", "dfine"),
+                "detection_models": det.get(
+                    "fused_sources", det.get("source", "dfine")
+                ),
+                "yolo_label": det.get("yolo_label", ""),
+                "yolo_drowning_score": round(
+                    float(det.get("drowning_score", 0.0) or 0.0), 3
+                ),
                 "behavior_label": clf.behavior_label,
                 "temporal_score": (
                     round(clf.temporal_score, 3)
@@ -1175,28 +1337,264 @@ class DetectionPipeline:
         )
         return persons, platforms
 
+    def _run_dfine(
+        self,
+        frame_bgr: np.ndarray,
+        confidence_threshold: float,
+    ) -> Tuple[List[dict], List[dict], List[dict]]:
+        if self._backend == "hf":
+            return self._detect_hf(frame_bgr, confidence_threshold)
+        if self._backend == "onnx":
+            return self._detect_onnx(frame_bgr, confidence_threshold)
+        return [], [], []
+
+    def _canonical_person_class_id(self) -> int:
+        return min(self._person_class_ids) if self._person_class_ids else 0
+
+    def _detect_yolo(
+        self,
+        frame_bgr: np.ndarray,
+        confidence_threshold: float,
+    ) -> Tuple[List[dict], List[dict]]:
+        """Run the YOLO ensemble member on the full frame.
+
+        Returns ``(person_detections, platform_detections)``. Person boxes use
+        source ``yolo``; custom classes containing "drown"/"struggl"/"distress"
+        carry ``drowning_score`` so the pipeline can raise the risk directly.
+        """
+        if self._yolo_model is None:
+            return [], []
+        class_ids = sorted(self._yolo_person_ids | self._yolo_platform_ids)
+        if not class_ids:
+            return [], []
+
+        height, width = frame_bgr.shape[:2]
+        device = self.config.yolo_device
+        if not device:
+            try:
+                import torch
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            except Exception:
+                device = "cpu"
+
+        with self._yolo_lock:
+            results = self._yolo_model.predict(
+                source=frame_bgr,
+                conf=float(self.config.yolo_conf),
+                imgsz=int(self.config.yolo_imgsz),
+                classes=class_ids,
+                iou=NMS_THRESHOLD,
+                device=device,
+                verbose=False,
+            )
+        if not results:
+            return [], []
+        result = results[0]
+        boxes = getattr(result, "boxes", None)
+        if boxes is None:
+            return [], []
+
+        persons: List[dict] = []
+        platforms: List[dict] = []
+        for box in boxes:
+            try:
+                conf = float(box.conf[0])
+                cls_id = int(box.cls[0])
+                xyxy = [float(v) for v in box.xyxy[0].tolist()]
+            except Exception:
+                continue
+            x1 = max(0.0, min(float(width), xyxy[0]))
+            y1 = max(0.0, min(float(height), xyxy[1]))
+            x2 = max(0.0, min(float(width), xyxy[2]))
+            y2 = max(0.0, min(float(height), xyxy[3]))
+            if x2 - x1 < 2 or y2 - y1 < 2:
+                continue
+            name = self._yolo_names.get(cls_id, str(cls_id))
+            if cls_id in self._yolo_platform_ids:
+                platforms.append({
+                    "class_id": cls_id,
+                    "confidence": conf,
+                    "box": [x1, y1, x2, y2],
+                    "source": "yolo",
+                    "yolo_label": name,
+                })
+            elif cls_id in self._yolo_person_ids:
+                is_drowning = cls_id in self._yolo_drowning_ids
+                persons.append({
+                    "class_id": cls_id,
+                    "confidence": conf,
+                    "box": [x1, y1, x2, y2],
+                    "source": "yolo",
+                    "yolo_label": name,
+                    "drowning_score": conf if is_drowning else 0.0,
+                })
+        return persons, platforms
+
+    def _filter_persons(
+        self,
+        persons: List[dict],
+        frame_height: int,
+        confidence_threshold: Optional[float] = None,
+    ) -> List[dict]:
+        """Apply the configured per-box person threshold.
+
+        Adaptive mode uses box-height thresholds; fixed mode uses
+        ``confidence_threshold`` (default: the current frame threshold set by
+        ``process_frame``). The raw detection floor used before the ensemble
+        merge is deliberately lower than this final threshold.
+        """
+        if self.config.distance_adaptive:
+            return self._apply_distance_threshold(persons, frame_height)
+        threshold = float(
+            self._conf_threshold
+            if confidence_threshold is None else confidence_threshold
+        )
+        return [
+            d for d in persons
+            if float(d.get("confidence", 0.0)) >= threshold
+        ]
+
+    def _merge_person_detections(
+        self,
+        dfine_persons: List[dict],
+        yolo_persons: List[dict],
+        frame_height: int,
+    ) -> List[dict]:
+        """Agreement-probability fusion of D-FINE and YOLO person boxes.
+
+        Matched pairs (IoU >= 0.5) get confidence ``1-(1-sd)(1-sy)`` and a
+        confidence-weighted box. Unmatched YOLO boxes are kept at 0.8x score
+        (1.0x for a direct YOLO ``drowning`` class). The result is NMS'd, then
+        filtered with the same fixed/adaptive threshold as D-FINE alone.
+        """
+        if not yolo_persons:
+            return self._filter_persons(
+                [dict(d) for d in dfine_persons], frame_height
+            )
+        used_df: set = set()
+        matched: List[dict] = []
+        yolo_only: List[dict] = []
+        for yd in yolo_persons:
+            best_iou, best_j = 0.0, -1
+            for j, dd in enumerate(dfine_persons):
+                if j in used_df:
+                    continue
+                value = calculate_iou(yd["box"], dd["box"])
+                if value > best_iou:
+                    best_iou, best_j = value, j
+            if best_j >= 0 and best_iou >= NMS_THRESHOLD:
+                used_df.add(best_j)
+                dd = dfine_persons[best_j]
+                sd = float(dd.get("confidence", 0.0))
+                sy = float(yd.get("confidence", 0.0))
+                wd = sd / max(1e-9, sd + sy)
+                box = [
+                    wd * float(dd["box"][k]) + (1.0 - wd) * float(yd["box"][k])
+                    for k in range(4)
+                ]
+                item = dict(dd)
+                item["box"] = box
+                item["confidence"] = 1.0 - (1.0 - sd) * (1.0 - sy)
+                # Keep D-FINE's source name so existing UI/tests stay stable.
+                item["source"] = dd.get("source", "dfine")
+                item["fused_sources"] = f"{item['source']}+yolo"
+                item["yolo_label"] = yd.get("yolo_label", "")
+                item["drowning_score"] = float(
+                    yd.get("drowning_score", 0.0) or 0.0
+                )
+                matched.append(item)
+            else:
+                yolo_only.append(yd)
+
+        merged = matched + [
+            dict(dd) for j, dd in enumerate(dfine_persons) if j not in used_df
+        ]
+        canonical_id = self._canonical_person_class_id()
+        for yd in yolo_only:
+            score = float(yd.get("confidence", 0.0))
+            drown_score = float(yd.get("drowning_score", 0.0) or 0.0)
+            item = dict(yd)
+            item["class_id"] = canonical_id
+            item["confidence"] = score * (1.0 if drown_score > 0.0 else 0.8)
+            item["source"] = "yolo"
+            item["fused_sources"] = "yolo"
+            item["yolo_label"] = yd.get("yolo_label", "")
+            item["drowning_score"] = drown_score
+            merged.append(item)
+
+        # Plain class-agnostic person NMS (matches the measured ensemble).
+        merged.sort(key=lambda d: float(d["confidence"]), reverse=True)
+        kept: List[dict] = []
+        for det in merged:
+            if all(
+                calculate_iou(det["box"], other["box"]) < NMS_THRESHOLD
+                for other in kept
+            ):
+                kept.append(det)
+        return self._filter_persons(kept, frame_height)
+
+    def _merge_platform_boxes(
+        self,
+        dfine_boxes: List[Sequence[float]],
+        yolo_platforms: List[dict],
+        confidence_threshold: float,
+    ) -> List[List[float]]:
+        merged = [[float(v) for v in box] for box in dfine_boxes]
+        candidates = [
+            p for p in yolo_platforms
+            if float(p.get("confidence", 0.0)) >= float(confidence_threshold)
+        ]
+        candidates.sort(
+            key=lambda p: float(p.get("confidence", 0.0)), reverse=True
+        )
+        for platform in candidates:
+            box = [float(v) for v in platform["box"]]
+            if not any(
+                calculate_iou(box, existing) >= NMS_THRESHOLD
+                for existing in merged
+            ):
+                merged.append(box)
+        return merged
+
     def _detect_all(
         self,
         frame_bgr: np.ndarray,
         confidence_threshold: float,
         scene_type: str = "surface",
     ) -> Tuple[List[dict], List[dict], List[dict]]:
-        """Run tiled D-FINE inference and return ``(persons, platforms, others)``."""
-        if self._backend == "hf":
-            persons, platforms, others = self._detect_hf(
+        """Run D-FINE + YOLO ensemble and return ``(persons, platforms, others)``."""
+        if not (self.config.use_yolo and self._yolo_model is not None):
+            persons, platforms, others = self._run_dfine(
                 frame_bgr, confidence_threshold
             )
-        elif self._backend == "onnx":
-            persons, platforms, others = self._detect_onnx(
-                frame_bgr, confidence_threshold
-            )
-        else:
-            return [], [], []
+            persons = self._filter_persons(persons, frame_bgr.shape[0])
+            return persons, platforms, others
 
-        if self.config.distance_adaptive:
-            persons = self._apply_distance_threshold(
-                persons, frame_bgr.shape[0]
-            )
+        dfine_future = self._detect_pool.submit(
+            self._run_dfine, frame_bgr, confidence_threshold
+        )
+        yolo_future = self._detect_pool.submit(
+            self._detect_yolo, frame_bgr, confidence_threshold
+        )
+        dfine_persons, dfine_platforms, dfine_others = dfine_future.result()
+        yolo_persons, yolo_platforms = yolo_future.result()
+
+        persons = self._merge_person_detections(
+            dfine_persons, yolo_persons, frame_bgr.shape[0],
+        )
+        platforms = self._merge_platform_boxes(
+            dfine_platforms, yolo_platforms, confidence_threshold
+        )
+        # Platform boxes double as near-object context for the temporal
+        # drowning package when it is active.
+        others = list(dfine_others)
+        if self._classifier.drowning_package is not None:
+            for box in platforms:
+                if not any(
+                    calculate_iou(box, existing) >= NMS_THRESHOLD
+                    for existing in others
+                ):
+                    others.append(box)
         return persons, platforms, others
 
     def _apply_distance_threshold(
@@ -1812,6 +2210,10 @@ class DetectionPipeline:
 
     def close(self):
         self._classifier.close()
+        try:
+            self._detect_pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:  # pragma: no cover - older Python
+            self._detect_pool.shutdown(wait=False)
 
 
 # --------------------------------------------------
