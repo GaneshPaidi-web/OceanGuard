@@ -55,8 +55,24 @@ class CameraProfileTests(unittest.TestCase):
     def test_shore_profile_disables_geofence(self):
         kw = self._kwargs("shore")
         self.assertFalse(kw["geofence"].get("enabled", True))
+        self.assertEqual(kw["geofence"].get("platform_confirm_hits"), 2)
         fence = Geofence.from_config(kw["geofence"], base_dir=PROJECT_ROOT)
         self.assertFalse(fence.active)
+        self.assertEqual(fence.platform_confirm_hits, 2)
+        self.assertAlmostEqual(kw["drowning_package_weight"], 0.35)
+        self.assertAlmostEqual(kw["yolo_drowning_min_risk_score"], 0.20)
+        self.assertAlmostEqual(kw["yolo_drowning_min_water_ratio"], 0.20)
+        self.assertAlmostEqual(kw["yolo_drowning_ema_alpha"], 0.50)
+        self.assertAlmostEqual(kw["yolo_drowning_exit_conf"], 0.20)
+        self.assertEqual(kw["yolo_drowning_confirm_hits"], 2)
+        self.assertEqual(kw["platform_box_confirm_hits"], 2)
+        self.assertEqual(kw["alert_confirm_hits"], 2)
+        # Observe-then-decide defaults: keep DROWNING while observing, then
+        # confirm swimming only after a camera-compensated location change.
+        self.assertAlmostEqual(kw["swimming_move_min_body_lengths"], 1.0)
+        self.assertEqual(kw["swimming_move_min_observations"], 2)
+        self.assertAlmostEqual(kw["swimming_observe_seconds"], 1.5)
+        self.assertEqual(kw["swimming_observe_min_observations"], 3)
 
     def test_default_pipeline_config_disables_geofence(self):
         cfg = load_config(str(PROJECT_ROOT / "configs" / "pipeline.yaml"))

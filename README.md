@@ -3,15 +3,28 @@
 Temporal drowning-risk detection for **beach / surface cameras**, **underwater
 cameras** and **sonar or monochrome feeds**.
 
-The system finds people with a fine-tunable D-FINE detector, measures pose with
-MediaPipe, and decides whether someone is drowning with a **water-gated,
-temporal risk engine**. It is deliberately *not* a per-frame "is this person
-horizontal?" classifier — that approach produces constant false alarms on
-swimmers.
+The system detects people and drowning with the fine-tuned YOLO26x checkpoint
+`best.pt`, detects boats/surfboards with stock COCO D-FINE in platform-only
+mode, measures pose with MediaPipe, and decides whether someone is drowning
+with a **water-gated, temporal risk engine**. It is deliberately *not* a
+per-frame "is this person horizontal?" classifier — that approach produces
+constant false alarms on swimmers.
 
-> **No YOLO is used for detection or inference.** Annotations may arrive in
-> YOLO *format* (normalised boxes), but they are converted to COCO JSON and
-> used to fine-tune D-FINE.
+> **Current detector mode:** `best.pt` (classes `drowning`, `swimming`)
+> supplies person/drowning boxes; D-FINE (`models/dfine_s_coco.onnx`, COCO
+> classes `boat`, `surfboard`) runs alongside it in **platform-only** mode at
+> `dfine_platform_conf: 0.40`. People on detected platforms are suppressed
+> from `DROWNING` / `DISTRESS`. Stock `yolo11s.pt` remains available for the
+> legacy ensemble; set `dfine_platform_only: false` to restore it.
+> Recent false-alarm controls: persistent platform boxes, water/risk-gated
+> multi-hit direct YOLO escalation, two-hit alert confirmation, and reduced
+> temporal-cue weight. An optional separate **tube/flotation detector**
+> (`detector.tube_model_path`, disabled by default) adds narrow suppression for
+> calm/upright, visible people on persistent overlapping tube boxes with no
+> active distress cue. It is not a blanket platform suppression, and no
+> validated tube checkpoint is shipped; train one before enabling it.
+> Floating tubes are **not** a class in the shipped accurate checkpoints; see
+> the class-coverage note below.
 
 ---
 
@@ -24,7 +37,7 @@ swimmers.
 | False alarms on sand | No water context | HSV water mask + per-person in-water ratio gates aquatic cues |
 | Sonar / grayscale | COCO detector only (poor recall) | Classical blob detector fused with D-FINE |
 | Underwater footage | One global colour cast correction | Scene classification (`surface` / `underwater` / `grayscale` / `sonar`) + dark-channel dehazing |
-| Tracking | Nearest box / none | Constant-velocity tracker, track confirmation, pose caching |
+| Tracking | Nearest box / none | ByteTrack (Kalman + global association) with track confirmation, pose caching; legacy IoU tracker selectable |
 | Large 4K frames | Missed small people | Automatic tiled inference + optional flip TTA |
 | Web app | Drew a frame counter only | Background jobs, progress polling, annotated MP4, alert CSV, live MJPEG dashboard |
 | Evaluation | None | Detector AP@0.5 and risk precision/recall/F1 tools |
@@ -45,9 +58,10 @@ underwater_preprocessor.py     scene detection + enhancement + sonar flag
       ├──────────────► water_mask.py        per-person in-water ratio
       ▼
 detection_pipeline.py
-  ├─ D-FINE-S ONNX (tiled, batched, optional flip TTA)
+  ├─ YOLO26x best.pt  +  D-FINE platform detector (platform-only mode)
   ├─ sonar_detector.py (blob detection + fusion on sonar frames)
-  ├─ PersonTracker (constant velocity, confirmation, motion features)
+  ├─ ByteTrackPersonTracker (Kalman/ByteTrack IDs, confirmation, motion features;
+  │                          custom = legacy constant-velocity PersonTracker)
   └─ pose scheduling (largest in-water tracks only)
       │
       ▼
@@ -162,12 +176,17 @@ Behaviour:
 | `hold_seconds` | Must stay outside/inside this long before alerting (default 1.5 s) |
 | `clear_seconds` | Alert stays up this long after the person returns (hysteresis) |
 | `require_in_water` | People on dry sand are ignored; `water_ratio` must pass `min_water_ratio` |
-| `exclude_platforms` | People on boats / surfboards are ignored, with a short grace period |
+| `exclude_platforms` | People on boats / ships / floating objects are ignored, with a short grace period |
 
-**Person-only by design.** D-FINE's COCO class 8 (boat) and class 37
-(surfboard) boxes are used only to exclude passengers — they are never tracked
-or geofenced. Someone who steps off a boat into the water becomes a normal
-geofence candidate after the grace period.
+**Platform suppression is separate from geofencing.** Platform boxes (boats
+and surfboards from stock COCO D-FINE by default; or whatever platform /
+`ship` / `tube` classes a custom checkpoint has) are supplied by D-FINE in
+platform-only mode. They are never tracked as people. A person overlapping a
+platform has `DROWNING` / `DISTRESS` downgraded to `NORMAL` (with
+`platform_suppressed: true`, `platform_reason` and a reason entry), and this
+suppression works even when the geofence itself is disabled (shore profiles).
+Someone who steps off a boat into the water becomes a normal candidate again
+after the platform grace period.
 
 Geofence alerts are independent of the drowning risk level: `risk_level` stays
 `NORMAL / DISTRESS / DROWNING`, while the result entry gains
@@ -200,16 +219,44 @@ Runtime models expected in `models/`:
 
 | File | Purpose |
 | --- | --- |
-| `models/dfine_s_coco.onnx` (+ `.onnx.data`) | D-FINE-S detector (person, boat, surfboard, ...) |
-| `yolo11s.pt` (project root or `YOLO_MODEL` path) | **Required** second ensemble member (Ultralytics YOLO) |
+| `best.pt` (project root or `YOLO_MODEL` path) | **Default** fine-tuned YOLO26x detector (classes `drowning`, `swimming`) |
+| `models/dfine_s_coco.onnx` (+ `.onnx.data`) | **Default** stock COCO D-FINE-S platform detector (COCO `boat`, `surfboard`; all classes loaded but only platform IDs used in platform-only mode) |
+| `models/dfine_swimmer/` | *Optional* D-FINE checkpoint with `boat`, `swimmer`, `buoy`, `jetski`, `life_saving_appliances` classes; not default because measured false platform positives are high |
+| `detector.tube_model_path` (`TUBE_MODEL_PATH`) | *Optional* separate Ultralytics YOLO tube/flotation detector (classes such as `flotation_device`, `swim_tube`, `floatie`, `swim ring`, `tube`); disabled by default, no validated checkpoint shipped |
+| `yolo11s.pt` | *Legacy* COCO YOLO ensemble member (used only when `YOLO_MODEL=yolo11s.pt`) |
 | `models/pose_landmarker_lite.task` | MediaPipe pose |
 | `models/risk_model.pkl` | *optional* learned risk calibration |
 
-The D-FINE + YOLO ensemble is required and always on. On a fresh checkout,
-install `ultralytics` (already listed in `requirements.txt`); if `yolo11s.pt`
-is absent, Ultralytics downloads it automatically when the filename is left as
-the bare default. For offline deployments, place `yolo11s.pt` in the project
-root or point `YOLO_MODEL` at a local checkpoint.
+The default pipeline runs `best.pt` on raw colour frames for person/drowning
+detection and D-FINE (`models/dfine_s_coco.onnx`) on the preprocessed frame for
+platform boxes. `drowning` and `swimming` YOLO boxes both become person tracks;
+`drowning` also carries a direct `drowning_score` that can escalate risk to
+`DROWNING`. Platform boxes suppress `DROWNING` / `DISTRESS` for passengers.
+The heuristic `WaterMaskEstimator` supplies water context.
+
+Class coverage caveat: stock COCO D-FINE has `boat` (covers boats/ships) and
+`surfboard`, **not** a literal `ship` or floating-tube class. Standard
+`yolo26x.pt` is also COCO-pretrained, so it has the same limitation (`boat` =
+class 8 and `surfboard` = class 37; no `ship`/`tube`); on the bundled beach
+frame it emitted 9 low-confidence `boat` boxes at confidence floor 0.05
+(0.06–0.29) and none at >= 0.30. The optional `models/dfine_swimmer` nominally
+has `buoy` and `life_saving_appliances` proxies for tubes, but at confidence
+0.20 it emitted 44–257 platform boxes per frame across the bundled clips
+(covering sky, sand and people) and suppressed genuine drownings, so it is not
+used by default. At the default `dfine_platform_conf: 0.40`, stock COCO D-FINE
+was sanity-checked on six sampled bundled frames (beach x2, cartoon, WhatsApp,
+pole x2): it produced 0-3 platform boxes per frame and none overlapped a YOLO
+person box, so no genuine drowning was suppressed on those frames. To get
+reliable ship/platform detection, fine-tune and validate a checkpoint with
+explicit `ship`/platform labels; the platform label mapper already treats those
+names as platforms. For calm people/children/sleeping people on flotation
+tubes, prefer the optional separate tube detector described below instead of
+blanket platform exclusion: train a small checkpoint with explicit tube labels
+and set `detector.tube_model_path` (empty/disabled by default; no validated
+tube checkpoint is shipped). To restore the legacy COCO D-FINE + YOLO11s person
+ensemble, set `dfine_platform_only: false` and `yolo_model: yolo11s.pt` (or
+`DFINE_PLATFORM_ONLY=0 YOLO_MODEL=yolo11s.pt`). To run YOLO only, set
+`use_dfine: false`.
 
 Install:
 
@@ -323,7 +370,7 @@ Outputs are written to `outputs/`:
 
 - `<id>_<name>_processed.mp4` — annotated video
 - `<id>_<name>_preview.jpg` — first frame
-- `<id>_<name>_detections.csv` — every detection, every feature
+- `<id>_<name>_detections.csv` - every detection, every feature (including `on_platform`, `on_tube`, `tube_overlap`, `tube_suppressed`)
 - `<id>_<name>_alerts.csv` — de-duplicated risk transitions
 
 ---
@@ -335,9 +382,9 @@ Environment variables override the file:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DFINE_ONNX` | `models/dfine_s_coco.onnx` | detector path |
-| `DFINE_CONF` | `0.94` | near/large-person threshold for the shore profile (also the fixed threshold when adaptive mode is off). COCO D-FINE: `0.60`–`0.95`. The fine-tuned `dfine_swimmer` model: ~`0.25` (its scores run much lower) |
-| `DFINE_CONF_FAR` | `0.50` | far/small-person threshold used by distance-adaptive mode |
+| `DFINE_ONNX` | `models/dfine_s_coco.onnx` | D-FINE path (`.onnx` file, or a Hugging Face directory such as `models/dfine_swimmer`) |
+| `DFINE_CONF` | `0.15` | final person threshold in hybrid/legacy mode; in adaptive mode this is the near/large-box threshold. `best.pt` emits many real people at 0.15-0.40. `models/dfine_swimmer` scores even lower on people (~0.25) |
+| `DFINE_CONF_FAR` | `0.10` | far/small-person threshold used by distance-adaptive mode |
 | `DISTANCE_ADAPTIVE` | `1` (YAML) | enable size-based per-box confidence thresholds |
 | `FAR_BOX_RATIO` | `0.12` | box height / frame height at or below which a person is "far" |
 | `NEAR_BOX_RATIO` | `0.28` | box height / frame height at or above which a person is "near" |
@@ -353,11 +400,46 @@ Environment variables override the file:
 | `SAMPLE_FPS` | `2` | analysis frame rate |
 | `BATCH_SIZE` | `8` | ONNX tile batch |
 | `ENABLE_TTA` | `0` | flip TTA |
-| `YOLO_MODEL` | `yolo11s.pt` | Ultralytics checkpoint for the required D-FINE + YOLO ensemble; point at a fine-tuned checkpoint with a `drowning` class to enable direct drowning detection |
-| `YOLO_CONF` | `0.05` | raw YOLO detection floor before the ensemble merge |
+| `USE_DFINE` | `1` | load D-FINE (platform-only mode by default; set `0` for YOLO-only) |
+| `USE_YOLO` | `1` | set `0` to disable YOLO (loads D-FINE as sole detector) |
+| `DFINE_PLATFORM_ONLY` | `1` | D-FINE supplies only platform boxes; YOLO supplies persons. Set `0` for the legacy D-FINE + YOLO person ensemble |
+| `DFINE_PLATFORM_CONF` | `0.40` | D-FINE platform-box confidence floor in platform-only mode (conservative default; at 0.20–0.35 stock COCO emitted false platform boxes overlapping a person on a sample clip) |
+| `YOLO_MODEL` | `best.pt` | Ultralytics checkpoint; fine-tuned `best.pt` has `drowning`/`swimming` classes |
+| `YOLO_CONF` | `0.02` | raw YOLO detection confidence floor before person/adaptive filtering (lowered because `best.pt` outputs real people at low scores; final boxes still need to clear `conf` / `conf_far`) |
 | `YOLO_IMGSZ` | `640` | YOLO inference image size |
 | `YOLO_DEVICE` | auto | `cpu`, `0`, `cuda:0`, ... (empty = CUDA if available, else CPU) |
-| `YOLO_DROWNING_ALERT_CONF` | `0.60` | confidence at which a custom YOLO `drowning`/`struggling`/`distress` class directly escalates risk to `DROWNING` (`0` disables escalation, cue is still logged) |
+| `YOLO_DROWNING_ALERT_CONF` | `0.30` | smoothed confidence at which a custom YOLO `drowning`/`struggling`/`distress` class can directly escalate risk to `DROWNING` (`0` disables escalation, cue is still logged) |
+| `YOLO_DROWNING_CONFIRM_HITS` | `2` | consecutive confirmed observations above the alert confidence required before direct YOLO escalation |
+| `YOLO_DROWNING_MIN_WATER_RATIO` | `0.20` | minimum per-person in-water ratio for direct YOLO escalation on surface scenes (`underwater`/`sonar` bypass; unknown mask is allowed) |
+| `YOLO_DROWNING_MIN_RISK_SCORE` | `0.20` | minimum temporal risk-model score needed for direct YOLO escalation on surface scenes (underwater/sonar bypass) |
+| `YOLO_DROWNING_EMA_ALPHA` | `0.50` | per-track EMA smoothing factor for the YOLO drowning score; damps single-frame spikes |
+| `YOLO_DROWNING_EXIT_CONF` | `0.20` | hysteresis exit threshold: an active direct-YOLO `DROWNING` stays until the smoothed score drops below this |
+| `SWIMMING_TRACK_OVERRIDE` | `1` | track-level observe-then-decide: keep the model's `DROWNING`/`DISTRESS` judgement while observing a track without alerting yet; confirm swimmer only after a camera-compensated location change, otherwise let the deferred drowning alert fire; acute distress cues still win |
+| `SWIMMING_MOVE_MIN_BODY_LENGTHS` | `1.0` | camera-compensated start-to-current displacement (in body lengths) that confirms the tracked person moved to another location (swimmer) |
+| `SWIMMING_MOVE_MIN_OBSERVATIONS` | `2` | minimum track observations before location movement can confirm a swimmer |
+| `SWIMMING_OBSERVE_SECONDS` | `1.5` | observation window before a track with no location change is judged stationary and its deferred drowning/distress alert is allowed |
+| `SWIMMING_OBSERVE_MIN_OBSERVATIONS` | `3` | minimum track observations in the observation window |
+| `SWIMMING_FORWARD_MIN_OBSERVATIONS` | `4` | minimum track observations in the forward-motion diagnostic window |
+| `SWIMMING_FORWARD_MIN_NET_BODY_LENGTHS` | `0.75` | camera-compensated net displacement (in body lengths) for the forward-motion diagnostic |
+| `SWIMMING_HORIZONTAL_MAX_ANGLE_DEG` | `40` | torso angle from horizontal (0 = horizontal) counted in the horizontal-posture diagnostic |
+| `SWIMMING_HORIZONTAL_ASPECT_RATIO` | `1.35` | box width/height fallback threshold for the horizontal-posture diagnostic when pose is unavailable |
+| `TRACKER` | `bytetrack` | person tracker backend: `bytetrack` (Kalman + global association, keeps one ID for the same person) or `custom` (legacy constant-velocity IoU/distance `PersonTracker`) |
+| `BYTETRACK_HIGH_THRESH` | `0.10` | ByteTrack high-confidence association threshold (lowered from stock `0.25` for `best.pt`'s low person scores) |
+| `BYTETRACK_LOW_THRESH` | `0.05` | ByteTrack low-confidence second-stage threshold |
+| `BYTETRACK_NEW_TRACK_THRESH` | `0.10` | minimum score for a new ByteTrack track |
+| `BYTETRACK_MATCH_THRESH` | `0.8` | ByteTrack association distance threshold |
+| `BYTETRACK_TRACK_BUFFER` | `3` | sampled frames a lost track is kept for re-association (3 at 2 FPS = 1.5 s) |
+| `BYTETRACK_FUSE_SCORE` | `0` | multiply association IoU by detector score (disabled so low-confidence person boxes can match) |
+| `ALERT_CONFIRM_HITS` | `2` | consecutive confirmed `DISTRESS`/`DROWNING` observations required before a risk alert and snapshot are emitted |
+| `DROWNING_PACKAGE_WEIGHT` | `0.35` | maximum contribution of the temporal behaviour cue; kept below `DISTRESS_ENTER` so motion/pose cues must corroborate it |
+| `PLATFORM_BOX_CONFIRM_HITS` | `2` | consecutive frames a platform box must persist before it can suppress a person |
+| `TUBE_MODEL_PATH` | `""` (disabled) | optional separate tube/flotation YOLO checkpoint; `TUBE_MODEL` is accepted as an alias. Empty disables the detector |
+| `TUBE_CONF` | `0.25` | tube detector confidence threshold |
+| `TUBE_IMGSZ` | `640` | tube detector inference image size |
+| `TUBE_DEVICE` | auto | `cpu`, `0`, `cuda:0`, ... for the tube detector |
+| `TUBE_CONFIRM_HITS` | `2` | consecutive frames a tube box must persist before it can be matched to a person |
+| `TUBE_OVERLAP_HITS` | `2` | consecutive confirmed person observations overlapping a confirmed tube box before `on_tube` is true |
+| `TUBE_MIN_OVERLAP` | `0.20` | minimum intersection-over-smaller-box overlap between a person and a confirmed tube box |
 | `STREAM_SOURCE` | `""` | RTSP URL, video path or camera index |
 | `MAX_UPLOAD_MB` | `500` | upload limit |
 | `HOST` / `PORT` | `127.0.0.1` / `5000` | server bind |
@@ -371,17 +453,88 @@ $env:STREAM_SOURCE = "rtsp://user:pass@192.168.1.20:554/stream1"
 python app.py
 ```
 
-> **Detector choice:** `models/dfine_s_coco.onnx` is the default and is well
-> calibrated on beach/surface footage (people often score `0.7`–`0.9`). The
-> fine-tuned `models/dfine_swimmer` model produces much lower scores
-> (~`0.22`–`0.32` on the bundled beach clip), so a `0.55` threshold detects
-> nothing. Use `DFINE_ONNX=models/dfine_swimmer` with `DFINE_CONF=0.25`, or
-> retrain/recalibrate that model before raising the threshold.
+> **Detector choice:** the default hybrid stack is `best.pt` for persons /
+> drowning plus stock `models/dfine_s_coco.onnx` in platform-only mode for
+> boats/surfboards (`dfine_platform_conf: 0.40`). `models/dfine_swimmer` has
+> nominal `buoy`/`life_saving_appliances` classes, but on the bundled clips it
+> emitted 44–257 false platform boxes per frame at 0.20 and suppressed genuine
+> drownings; do not use it at 0.20 or treat it as validated. For the legacy
+> COCO D-FINE + YOLO person ensemble keep `models/dfine_s_coco.onnx` and set
+> `dfine_platform_only: false`; that COCO model is well calibrated on
+> beach/surface people (often `0.7`–`0.9`).
 
-### Required D-FINE + YOLO ensemble (including drowning)
+### Detector modes: hybrid default, YOLO-only, legacy ensemble
 
-The production pipeline does not run D-FINE alone. Every frame runs both
-D-FINE-S and Ultralytics YOLO, then merges the results:
+**Current default (`use_dfine: true`, `use_yolo: true`,
+`dfine_platform_only: true`, `dfine_platform_conf: 0.40`,
+`yolo_model: best.pt`, `onnx: models/dfine_s_coco.onnx`)** runs two detectors
+per frame:
+
+- **YOLO (`best.pt`)** runs on the raw colour frame (bypassing underwater
+  dehazing/CLAHE, which can erase fine-tuned detections). `drowning` and
+  `swimming` boxes are both normalised to person tracks for tracking and
+  classification; `drowning` carries `drowning_score = confidence` and can
+  escalate risk directly, while `swimming` has `drowning_score = 0`. The
+  fixed (`detector.conf`) or distance-adaptive (`conf_far` / `conf`) person
+  threshold is applied after YOLO detection. YOLO platform classes are also
+  accepted by name if the checkpoint has them. Annotated boxes show the
+  temporal risk level (`NORMAL` / `DISTRESS` / `DROWNING`) plus
+  `YOLO:<label>` (for example `YOLO:swimming` or `YOLO:drowning`) and the
+  CSV has `source`/`yolo_label` columns, so the detector label is visible
+  separately from the risk judgement.
+- **D-FINE (`models/dfine_s_coco.onnx`)** runs on the preprocessed frame in
+  **platform-only** mode. Its person boxes are ignored; only platform classes
+  (`boat` = COCO 8, `surfboard` = COCO 37, plus any custom `ship` / `tube` /
+  `vessel` / `platform` / ... labels) become platform boxes above
+  `dfine_platform_conf` (`0.40`).
+- **Person on a platform** (YOLO person box overlapping a D-FINE platform box
+  for `platform_box_confirm_hits: 2` consecutive frames, then overlapping the
+  person for `geofence.platform_confirm_hits: 2` consecutive observations, or
+  still inside `platform_grace_seconds`) has `DROWNING` / `DISTRESS`
+  downgraded to `NORMAL`. Transient one-frame boxes do not suppress a
+  swimmer. The suppression runs even when the geofence is disabled (shore
+  profile) and is reflected in `on_platform`, `platform_suppressed` and
+  `platform_reason`.
+- **Optional tube/flotation detector (separate from platform suppression).**
+  When `detector.tube_model_path` (or `TUBE_MODEL_PATH`) is set, that
+  checkpoint runs on the raw frame at `tube_conf` / `tube_imgsz` and its
+  class names are mapped with the aliases `flotation_device`, `swim_tube`,
+  `floatie`, `floaty`, `swim ring`, `lifebuoy`, `pool float`, `inner tube`,
+  `floating tube`, `inflatable`, `tube`, ... (empty path disables the whole
+  path). Tube boxes are **not** added to platform/geofence exclusion and are
+  **not** a blanket suppression: a box must persist for `tube_confirm_hits`
+  consecutive frames, and a confirmed track must overlap a confirmed tube box
+  (overlap >= `tube_min_overlap`) for `tube_overlap_hits` consecutive confirmed
+  observations. Even then, `DROWNING` / `DISTRESS` is downgraded to `NORMAL`
+  only for calm/upright posture with visible pose (>= 0.20), not head-below-hip
+  or face-down, and with no active struggle/submersion/strike/slipping cue
+  (`struggle`, `sinking`, `head_submerged`, `head_below`, `pose_lost`,
+  `mouth_at_water`, `face_down`, `arm_*`, `submerge_resurface`,
+  `movement_stop`, `balance_loss`, `sudden_movement`, `appearance_drowning`).
+  Calm-float cues such as `inactivity`, `horizontal_no_progress`,
+  `bobbing`, `learned_model` and `drowning_package` deliberately do not block
+  suppression. Active distress or unsafe posture keeps the alert and records
+  why tube suppression was skipped. Each result and detection CSV row carries
+  `on_tube`, `tube_overlap` and `tube_suppressed`; annotated boxes show
+  `| TUBE:calm` when suppressed.
+  No tube checkpoint has been trained or validated in this repository yet, and
+  no labelled close-range/overhead tube/child/sleeping-on-tube test set exists
+  locally. Candidate public datasets inspected earlier (aerial SeaDronesSee,
+  navigation-light IALA buoys) are not the right domain, so tube suppression
+  has **no measured real-world false-alarm/suppression metric** until a
+  dedicated checkpoint and labelled split are collected. Do not enable it with
+  an unvalidated model.
+- **Water** is still estimated heuristically by `WaterMaskEstimator`
+  (`enable_water_mask: true`), independent of the detectors.
+
+**YOLO-only (`use_dfine: false`, `use_yolo: true`, `yolo_model: best.pt`)**
+runs `best.pt` alone on the raw frame. It has no platform detector because
+`best.pt` only predicts `drowning` and `swimming`; passenger suppression is
+inactive unless you supply a YOLO checkpoint that also has platform classes.
+
+**Legacy D-FINE + YOLO person ensemble (`use_dfine: true`,
+`dfine_platform_only: false`)** runs D-FINE-S and Ultralytics YOLO on each
+preprocessed frame and merges the results:
 
 - **Person boxes** are fused by agreement probability: pairs with IoU >= 0.50
   get `1 - (1 - s_dfine) * (1 - s_yolo)` and a confidence-weighted box;
@@ -389,16 +542,46 @@ D-FINE-S and Ultralytics YOLO, then merges the results:
   `drowning` class). The merged boxes then pass the normal fixed
   (`detector.conf`) or distance-adaptive (`conf_far` / `conf` / ratios)
   threshold. Both members run at the low raw floor (`YOLO_CONF`, default
-  `0.05`) before the merge.
+  `0.02`) before the merge.
 - **Ships / boats / platforms** (`boat`, `ship`, `vessel`, `surfboard`,
   `jetski`, `kayak`, `raft`, `platform`, ...) are unioned from both detectors
   (NMS IoU 0.50) and used for geofence passenger exclusion and near-object
   context. YOLO classes are mapped by name, so custom checkpoints work.
 - **YOLO drowning class**: a custom-trained YOLO checkpoint whose class names
   contain `drowning`, `struggling`, or `distress` is treated as a person box
-  carrying a direct drowning score. When that score reaches
-  `yolo_drowning_alert_conf` (default `0.60`), the track's risk level is
-  escalated to `DROWNING` and the reason/cue is logged in results and CSV.
+  carrying a direct drowning score. The raw per-frame score is EMA-smoothed
+  per track (`yolo_drowning_ema_alpha: 0.50`); it must reach
+  `yolo_drowning_alert_conf` (default `0.30`) across
+  `yolo_drowning_confirm_hits` (default `2`) confirmed observations, have
+  water context (`yolo_drowning_min_water_ratio: 0.20`, bypassed for
+  `underwater`/`sonar` or an unknown mask), and on surface scenes agree with
+  the temporal risk model (`yolo_drowning_min_risk_score: 0.20`). Once
+  escalated, hysteresis keeps `DROWNING` until the smoothed score drops
+  below `yolo_drowning_exit_conf` (default `0.20`). The reason/cue is logged
+  in results and CSV (`yolo_drowning_smoothed` and `alert_hits` fields are
+  also included in each detection entry).
+- **Track-level observe-then-decide**: a swimmer who looks like `drowning`
+  frame-by-frame is tracked across the clip. While the track is still being
+  observed (default `1.5 s`, at least `3` observations) and has not changed
+  location, the model's `DROWNING`/`DISTRESS` judgement is kept, `risk_level`
+  stays `DROWNING`/`DISTRESS`, and **no risk alert is emitted yet**
+  (`alert_pending: true`, `movement_verdict: "observing"`). If the tracked
+  person moves from one location to another — camera-compensated start-to-
+  current displacement >= `1.0` box height — the track is latched as a
+  `swimming`/`NORMAL` swimmer, false drowning escalation/alerts for that
+  track are withdrawn, and acute distress cues (`inactivity`, `sinking`,
+  `head_submerged`, `movement_stop`, `pose_lost`) can still take over. If the
+  observation window ends with no location change (`movement_verdict:
+  "stationary"`), the deferred `DROWNING`/`DISTRESS` alert fires; in batch
+  video processing any still-pending alert for a non-moving track is emitted
+  at the end of the clip. Forward-motion and horizontal-posture measurements
+  remain in `swimming_evidence` as diagnostics, but do **not** clear a person
+  who stays at one location. Results include `location_moved`,
+  `movement_verdict`, `alert_pending`, `swimming_track`, `swimming_override`,
+  `swimming_suppressed`, `swimming_evidence`, and `activity_label`;
+  annotated boxes show `| OBSERVING` while deferred and `| SWIM:track` once
+  confirmed. Disable with `swimming_track_override: false` /
+  `SWIMMING_TRACK_OVERRIDE=0`.
 - **Stock `yolo11s.pt` is COCO-pretrained only**: it has no `drowning` class,
   so it contributes person/boat/surfboard detections and fusion only. To let
   YOLO itself detect drowning, fine-tune it on the labelled `models/pose`
@@ -414,10 +597,62 @@ D-FINE-S and Ultralytics YOLO, then merges the results:
   $env:YOLO_MODEL = "runs/yolo_drowning/train/weights/best.pt"
   ```
 
-  A drowning/swimming-only fine-tune keeps platform boxes from D-FINE-S; add
-  `boat`/`ship` classes to the training data if you want platform boxes from
-  the YOLO member too. Ultralytics is AGPL-3.0 licensed; review its license
-  before redistribution.
+  A drowning/swimming-only fine-tune keeps platform boxes from the D-FINE
+  platform detector; add `boat`/`ship` classes to the training data if you
+  want platform boxes from the YOLO member too. Ultralytics is AGPL-3.0
+  licensed; review its license before redistribution.
+
+### False-alarm and snapshot controls
+
+The default configuration applies practical guards against single-frame and
+off-water false alarms:
+
+- **Direct YOLO escalation is gated.** The per-track `drowning` score is
+  EMA-smoothed (`yolo_drowning_ema_alpha: 0.50`), must exceed
+  `yolo_drowning_alert_conf` (`0.30`) for `yolo_drowning_confirm_hits` (`2`)
+  confirmed observations, must have water context
+  (`yolo_drowning_min_water_ratio: 0.20`; bypassed for `underwater`/`sonar`
+  or unknown water mask), and on surface scenes must be corroborated by the
+  temporal risk model (`yolo_drowning_min_risk_score: 0.20`). Hysteresis
+  keeps an active escalation until the smoothed score falls below
+  `yolo_drowning_exit_conf` (`0.20`).
+- **Risk alerts require sustained confirmed evidence.** A `DISTRESS` /
+  `DROWNING` alert and its snapshot require `alert_confirm_hits` (`2`)
+  consecutive confirmed alert-worthy observations. Only confirmed
+  observations advance alert transition state.
+- **Platform suppression needs persistent boxes.** A platform box must be
+  seen for `platform_box_confirm_hits` (`2`) consecutive frames and overlap a
+  person for `geofence.platform_confirm_hits` (`2`) observations before that
+  person is downgraded to `NORMAL`; one-frame stray boxes do not hide a
+  swimmer. The grace-period exclusion still applies after confirmation.
+- **Tube suppression is optional, guarded and non-blanket.** The separate tube
+  detector is disabled unless `tube_model_path` is configured. Persistent tube
+  boxes (`tube_confirm_hits: 2`) plus consecutive person overlap
+  (`tube_overlap_hits: 2`, `tube_min_overlap: 0.20`) are required, and only
+  calm/upright visible posture without active distress/face-down cues is
+  suppressed; active distress on a tube still alerts. Skipped/suppressed
+  decisions are recorded in reasons and CSV (`on_tube`, `tube_overlap`,
+  `tube_suppressed`). This path has only synthetic regression tests so far,
+  not a labelled tube benchmark.
+- **Temporal behaviour must be corroborated.** `drowning_package_weight` is
+  reduced from `0.70` to `0.35` (below `DISTRESS_ENTER = 0.36`), so the GRU
+  cue alone cannot raise `DISTRESS`/`DROWNING`.
+
+Measured unlabelled smoke tests on the bundled clips (not a labelled
+false-alarm validation split; no precision/recall claim):
+
+| Clip | Run | Measured result |
+| --- | --- | --- |
+| `test_images/shore/vecteezy_cartoon-character-drowning-in-ocean-waving-for-help_79019170.mp4` | New defaults | 10 sampled frames / 10 detections / 1 track; 1 confirmed `DROWNING`; 1 alert at `3.048s` (frame 192, confirmed 2-hit) with snapshot `*_alert_1_drowning_192.jpg` |
+| `test_images/beach.mp4` (`--max-frames 160`) | Before controls (lowered YOLO thresholds, single-frame escalation) | 24 sampled frames / 139 detections / 13 tracks; 7 `DROWNING`, 2 `DISTRESS`, 4 `NORMAL`; 13 alerts including on-land tracks `#2`/`#15` and several temporal-cue-driven alerts |
+| `test_images/beach.mp4` (`--max-frames 160`) | With controls | 24 sampled frames / 139 detections / 13 tracks; 0 `DROWNING`, 5 `DISTRESS`, 8 `NORMAL`; 5 alerts (all `DISTRESS`, one each for tracks `#1`, `#6`, `#7`, `#8`, `#17`). On-land tracks `#2` and `#15` stayed `NORMAL` with `water_ratio <= 0.023` even when raw YOLO drowning confidence reached `0.54`/`0.61` |
+
+The beach results are still all `DISTRESS` alerts on busy footage and include
+temporal-cue contributions; they are unlabelled smoke measurements, so
+validate thresholds on your own labelled footage before relying on them. Tube
+suppression was not benchmarked: no validated tube checkpoint or labelled
+tube/child/sleeping-on-tube test split exists locally. Its unit/regression
+tests are synthetic and make no real-world accuracy claim.
 
 ### Long-distance vs short-distance cameras
 
@@ -431,9 +666,9 @@ size-based thresholds.
 
 ```yaml
 detector:
-  conf: 0.45          # near/large boxes (short-distance camera)
+  conf: 0.15          # near/large boxes (short-distance camera)
   distance_adaptive: true
-  conf_far: 0.30      # far/small boxes (long-distance camera)
+  conf_far: 0.10      # far/small boxes (long-distance camera)
   far_box_ratio: 0.12 # box height / frame height below this = far
   near_box_ratio: 0.28# box height / frame height above this = near
 ```
@@ -455,16 +690,16 @@ python video_processor.py short_distance.mp4 --conf 0.55 --no-distance-adaptive
 **Tune adaptive mode per video** — `--conf` is the near threshold:
 
 ```powershell
-python video_processor.py long_distance.mp4  --conf 0.45 --conf-far 0.28
-python video_processor.py short_distance.mp4 --conf 0.55 --conf-far 0.35
+python video_processor.py long_distance.mp4  --conf 0.15 --conf-far 0.08
+python video_processor.py short_distance.mp4 --conf 0.25 --conf-far 0.15
 ```
 
 Environment equivalents:
 
 ```powershell
 $env:DISTANCE_ADAPTIVE = "1"
-$env:DFINE_CONF       = "0.60"   # near/large boxes
-$env:DFINE_CONF_FAR   = "0.30"   # far/small boxes
+$env:DFINE_CONF       = "0.15"   # near/large boxes
+$env:DFINE_CONF_FAR   = "0.10"   # far/small boxes
 $env:FAR_BOX_RATIO    = "0.12"
 $env:NEAR_BOX_RATIO   = "0.28"
 python app.py
@@ -476,9 +711,9 @@ camera, start separate instances with `AQUAGUARD_CONFIG` pointing at different
 YAML files.
 
 How to calibrate: run the long-distance clip once at a low fixed threshold
-(e.g. `--conf 0.25 --no-distance-adaptive`), inspect the annotated output, then
+(e.g. `--conf 0.15 --no-distance-adaptive`), inspect the annotated output, then
 raise `conf_far` until false objects disappear while swimmers remain. Do the
-same for the short-distance clip with `conf` (start at `0.60`). The per-box
+same for the short-distance clip with `conf` (start at `0.25`). The per-box
 ratios default to `0.12`/`0.28`; raise them if your far camera still shows
 large false objects.
 
@@ -489,7 +724,7 @@ The two camera roles are separate profiles:
 | | `configs/cameras/pole.yaml` | `configs/cameras/shore.yaml` |
 |---|---|---|
 | Job | Geofence crossing only | Drowning / distress risk |
-| Detector | `dfine_s_coco.onnx`, `conf 0.25`, 1280×1280 tiles, flip TTA | `dfine_s_coco.onnx`, `conf 0.94`, adaptive far/near thresholds |
+| Detector | `best.pt` persons + `dfine_s_coco.onnx` platform-only, YOLO `conf 0.25`, flip TTA on D-FINE | `best.pt` persons + `dfine_s_coco.onnx` platform-only, YOLO adaptive far/near thresholds |
 | Pose / behaviour | **Off** | **On** |
 | Super-resolution | **Off** | **On** |
 | Risk / drowning alerts | **Off** | **On** |
@@ -812,23 +1047,28 @@ blue sky is not mistaken for underwater footage.
 
 | Symptom | Fix |
 | --- | --- |
-| `D-FINE ONNX model not found` | Place `dfine_s_coco.onnx` in `models/` or set `DFINE_ONNX` |
-| `YOLO model not found` / `YOLO model could not be loaded` | Place `yolo11s.pt` in the project root, set `YOLO_MODEL` to a local checkpoint, or allow Ultralytics to download the bare default name |
-| `ultralytics is required` | `pip install ultralytics` (listed in `requirements.txt`); the ensemble is mandatory |
-| YOLO never reports `drowning` | Stock `yolo11s.pt` is COCO-only. Fine-tune it with `tools/colab/prepare_yolo_drowning_dataset.py` + `tools/colab/finetune_yolo_drowning.py` and set `YOLO_MODEL` to the trained `best.pt` |
+| `D-FINE model not found` | Place the checkpoint at the configured `detector.onnx` path (default `models/dfine_s_coco.onnx`) or set `DFINE_ONNX` |
+| `YOLO model not found` / `YOLO model could not be loaded` | Place `best.pt` in the project root, set `YOLO_MODEL` to a local checkpoint, or allow Ultralytics to download a bare checkpoint name |
+| `ultralytics is required` | `pip install ultralytics` (listed in `requirements.txt`); YOLO is the default person detector |
+| YOLO never reports `drowning` | `best.pt` is the fine-tuned drowning/swimming checkpoint; stock `yolo11s.pt` / `yolo26x.pt` are COCO-only. Train another with `tools/colab/prepare_yolo_drowning_dataset.py` + `tools/colab/finetune_yolo_drowning.py` and set `YOLO_MODEL` to its `best.pt` |
+| No platform boxes / passenger suppression inactive | Confirm `use_dfine: true`, `dfine_platform_only: true`, and `detector.onnx` points at `models/dfine_s_coco.onnx` (COCO `boat`/`surfboard`). `best.pt` alone has no platform classes. Stock D-FINE has no literal ship/tube class; the optional `models/dfine_swimmer` has buoy/tube proxies but was measured to emit hundreds of false platform boxes at 0.20 |
+| No ship / floating-tube detections | COCO `boat` covers boats/ships imperfectly; standard `yolo26x.pt` has the same COCO classes (`boat`, `surfboard`) and similarly lacks `ship`/`tube`. For dedicated ship classes fine-tune a checkpoint with explicit labels and use `DFINE_ONNX` or `YOLO_MODEL`; for flotation tubes train a small separate checkpoint with tube labels and set `detector.tube_model_path` / `TUBE_MODEL_PATH` (disabled by default; no validated tube checkpoint is shipped) |
+| Tube detector fails to load | `tube_model_path` must point to an existing Ultralytics `.pt` checkpoint whose class names include tube/flotation aliases (`flotation_device`, `swim_tube`, `floatie`, `swim ring`, `tube`, ...). Leave `tube_model_path: ""` to disable the optional path |
+| Calm person/child on tube still alerts, or tube fields are all false | The tube path is disabled by default; configure a trained tube checkpoint and check `on_tube` / `tube_overlap` / `tube_suppressed` in the detection CSV. Suppression intentionally requires persistent tube+person overlap, visible calm/upright posture, and no active distress or face-down cue; diagonal/low-visibility poses and active distress keep the alert. There is no real labelled tube benchmark yet |
 | MediaPipe model error | Place `pose_landmarker_lite.task` in `models/` or set `POSE_MODEL` |
 | Video has no audio | Expected: annotated output is video-only |
 | H.264 encode fails | Install ffmpeg or set `FFMPEG_PATH`; mp4v fallback is automatic |
-| Too many false alerts on land | Check `water_ratio` in the detection CSV; raise `IN_WATER_THRESHOLD` in `risk_engine.py` or fix water mask thresholds | If alerts persist on beach footage, verify camera-motion compensation is working (the pipeline estimates global panning/zooming motion via `cv2.phaseCorrelate` and subtracts it from track features). Set `AQUAGUARD_DEBUG=1` to dump per-track features CSV for inspection. |
-| False persons detected | Raise `detector.conf` / `DFINE_CONF` toward `0.65` with the COCO model. If you use `models/dfine_swimmer`, use ~`0.25` instead — its scores are much lower. |
+| Too many false alerts on land | Check `water_ratio` in the detection CSV; raise `IN_WATER_THRESHOLD` in `risk_engine.py` or fix water mask thresholds. Direct YOLO escalation on surface scenes is already gated by `yolo_drowning_min_water_ratio` (`0.20`) and risk-model corroboration. | If alerts persist on beach footage, verify camera-motion compensation is working (the pipeline estimates global panning/zooming motion via `cv2.phaseCorrelate` and subtracts it from track features). Set `AQUAGUARD_DEBUG=1` to dump per-track features CSV for inspection. |
+| Too many risk alerts on busy footage | Require more sustained evidence: raise `alert_confirm_hits` (risk alert + snapshot), `yolo_drowning_confirm_hits` (direct YOLO escalation), and/or `alert_cooldown`. Lower `drowning_package_weight` if alerts are driven by the temporal behaviour cue alone. |
+| False persons detected | Raise the YOLO person threshold (`conf` / `conf_far`, or `--conf`). In legacy D-FINE person mode, raise `detector.conf` / `DFINE_CONF` toward `0.65` with the COCO model, or ~`0.25` if using `models/dfine_swimmer` for people. |
 | Two boxes on one close-up person | The person straddles a tile boundary and each tile returns a partial box. The shore detector's full-frame consolidation pass merges those fragments automatically. Raising confidence will not help because both fragments score >0.9; lower `tile_w`/`tile_h` or use a frame-sized tile only if you do not need small-person recall. |
-| No persons detected | Lower `DFINE_CONF` toward `0.35` (or `DFINE_CONF_FAR` toward `0.28` in adaptive mode), and make sure `DFINE_ONNX` points at `models/dfine_s_coco.onnx`. Never use `0.55` with `dfine_swimmer`. |
-| Missed small swimmers | Lower `conf_far` / `DFINE_CONF_FAR`, enable `detector.superres` (box-focused SR), increase `--tta`, raise input resolution/tiling, or fine-tune D-FINE on in-water people. |
+| No persons detected | Lower the YOLO person threshold (`conf` / `conf_far`, or `DFINE_CONF` / `DFINE_CONF_FAR` only when the legacy D-FINE person path is active). If legacy mode uses `models/dfine_swimmer` for people, use ~`0.25`; never use `0.55`. |
+| Missed small swimmers | Lower `conf_far` (YOLO adaptive mode) or `DFINE_CONF_FAR` (legacy), enable `detector.superres` (box-focused SR), increase `--tta`, raise input resolution/tiling, or fine-tune on in-water people. |
 | Two cameras need different thresholds | Keep `distance_adaptive: true` (`conf` = near/short-distance, `conf_far` = far/long-distance), or run each video with a fixed `--conf` plus `--no-distance-adaptive`. |
 | Pole camera misses small people | Raise `tile_w`/`tile_h` (1280 or 1536), enable `tta: true`, lower `conf` toward `0.20`, and check `sample_fps`. Fine-tune `models/pole_person.onnx` if recall is still poor. |
 | Pole camera emits no crossing events | Confirm the danger polygon in `configs/geofence_pole.json`, and keep `crossing_confirm_hits: 5`, `hold_seconds: 0`, `min_track_age: 0`, `require_in_water: false`. A track must survive 5 consecutive frames. |
 | Pole camera emits too many crossings | Raise `crossing_confirm_hits`, require a larger `min_box`/track age, raise `conf`, or make the danger polygon smaller. The sample polygon is only a placeholder. |
-| Shore profile emits no drowning alerts | Check `camera_role: shore`, `classify_risk: true`, `drowning_alerts: true`, and `use_drowning_package: true` in `configs/cameras/shore.yaml`. |
+| Shore profile emits no drowning alerts | Check `camera_role: shore`, `classify_risk: true`, `drowning_alerts: true`, and `use_drowning_package: true` in `configs/cameras/shore.yaml`. Remember that risk alerts now need `alert_confirm_hits` (`2`) consecutive confirmed `DISTRESS`/`DROWNING` observations, and direct YOLO escalation additionally needs `yolo_drowning_confirm_hits` (`2`). |
 | Shore video still shows geofence alerts | Use the **Sea Shore** upload card and keep `geofence.enabled: false` in `configs/cameras/shore.yaml` / `configs/pipeline.yaml`. Geofence crossings belong to the pole profile. |
 | Slow 4K processing | Lower `--sample-fps`, reduce `--batch-size` if RAM-bound, process 1080p proxies |
 

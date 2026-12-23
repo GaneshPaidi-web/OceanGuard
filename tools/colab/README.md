@@ -172,7 +172,7 @@ $env:YOLO_MODEL = "path/to/best.pt"
 `detection_pipeline.py` maps classes by name:
 
 - `drowning` / `struggling` / `distress` -> person box with `drowning_score`;
-  when confidence >= `yolo_drowning_alert_conf` (default 0.60) the track risk
+  when confidence >= `yolo_drowning_alert_conf` (default 0.30) the track risk
   level is escalated to `DROWNING`.
 - `swimming` / `person` / `swimmer` -> normal person box.
 - `boat` / `ship` / `vessel` / `surfboard` / `platform` / ... -> platform box.

@@ -194,6 +194,57 @@ class PlatformExclusionTests(unittest.TestCase):
         self.assertFalse(result.excluded)
         self.assertTrue(result.breached)
 
+    def test_person_on_platform_requires_consecutive_overlap(self):
+        boat = [860, 280, 1010, 420]
+        fence = Geofence(
+            enabled=False, platform_confirm_hits=2,
+        )
+        first = fence.update(
+            5, 0.0, OUTSIDE_BOX, W, H,
+            track_age=5.0, in_water_ratio=0.9, platform_boxes=[boat],
+        )
+        self.assertFalse(first.excluded)
+        second = fence.update(
+            5, 0.5, OUTSIDE_BOX, W, H,
+            track_age=5.0, in_water_ratio=0.9, platform_boxes=[boat],
+        )
+        self.assertTrue(second.excluded)
+
+        # A missed overlap resets the confirmation counter.
+        miss = fence.update(
+            6, 2.0, OUTSIDE_BOX, W, H,
+            track_age=5.0, in_water_ratio=0.9, platform_boxes=[],
+        )
+        one_hit = fence.update(
+            6, 2.5, OUTSIDE_BOX, W, H,
+            track_age=5.0, in_water_ratio=0.9, platform_boxes=[boat],
+        )
+        self.assertFalse(miss.excluded)
+        self.assertFalse(one_hit.excluded)
+
+    def test_platform_exclusion_works_when_geofence_is_disabled(self):
+        # Shore profiles disable the geofence but still suppress DROWNING /
+        # DISTRESS risk for people on floating objects.
+        fence = make_fence(enabled=False)
+        boat = [860, 280, 1010, 420]
+        result = fence.update(
+            4, 0.0, OUTSIDE_BOX, W, H,
+            track_age=5.0, in_water_ratio=0.9, platform_boxes=[boat],
+        )
+        self.assertTrue(result.excluded)
+        self.assertEqual(
+            result.exclusion_reason, "person is on a boat/floating object"
+        )
+        self.assertFalse(result.breached)
+        self.assertFalse(result.event)
+
+        # Once the platform disappears and grace expires, exclusion clears.
+        cleared = fence.update(
+            4, 5.0, OUTSIDE_BOX, W, H,
+            track_age=10.0, in_water_ratio=0.9, platform_boxes=[],
+        )
+        self.assertFalse(cleared.excluded)
+
 
 class ConfigTests(unittest.TestCase):
     def test_no_zones_means_inactive(self):

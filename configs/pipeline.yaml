@@ -4,21 +4,99 @@
 #   DFINE_ONNX, DFINE_CONF, DFINE_CONF_FAR, DISTANCE_ADAPTIVE,
 #   FAR_BOX_RATIO, NEAR_BOX_RATIO, CAMERA_ROLE, ENABLE_POSE,
 #   CLASSIFY_RISK, DROWNING_ALERTS, CROSSING_CONFIRM_HITS, POSE_MODEL,
-#   BATCH_SIZE, ENABLE_TTA, YOLO_MODEL, YOLO_CONF, YOLO_IMGSZ, YOLO_DEVICE,
-#   YOLO_DROWNING_ALERT_CONF, SUPERRES, SUPERRES_MODEL, SUPERRES_SCALE,
-#   SAMPLE_FPS, MAX_UPLOAD_MB, STREAM_SOURCE, STREAM_SOURCE_SHORE,
-#   STREAM_SOURCE_POLE, HOST, PORT
+#   YOLO_IMGSZ, YOLO_DEVICE, YOLO_DROWNING_ALERT_CONF,
+#   YOLO_DROWNING_CONFIRM_HITS, YOLO_DROWNING_MIN_RISK_SCORE,
+#   YOLO_DROWNING_MIN_WATER_RATIO, YOLO_DROWNING_EMA_ALPHA,
+#   YOLO_DROWNING_EXIT_CONF, SWIMMING_TRACK_OVERRIDE,
+#   SWIMMING_MOVE_MIN_BODY_LENGTHS, SWIMMING_MOVE_MIN_OBSERVATIONS,
+#   SWIMMING_OBSERVE_SECONDS, SWIMMING_OBSERVE_MIN_OBSERVATIONS,
+#   SWIMMING_FORWARD_MIN_OBSERVATIONS, SWIMMING_FORWARD_MIN_NET_BODY_LENGTHS,
+#   SWIMMING_HORIZONTAL_MAX_ANGLE_DEG, SWIMMING_HORIZONTAL_ASPECT_RATIO,
+#   TRACKER, BYTETRACK_HIGH_THRESH, BYTETRACK_LOW_THRESH, BYTETRACK_NEW_TRACK_THRESH,
+#   BYTETRACK_MATCH_THRESH, BYTETRACK_TRACK_BUFFER, BYTETRACK_FUSE_SCORE,
+#   TUBE_MODEL_PATH, TUBE_CONF, TUBE_IMGSZ,
+#   TUBE_DEVICE, TUBE_CONFIRM_HITS, TUBE_OVERLAP_HITS, TUBE_MIN_OVERLAP,
+#   ALERT_CONFIRM_HITS, DROWNING_PACKAGE_WEIGHT,
+#   PLATFORM_BOX_CONFIRM_HITS, USE_YOLO,
+#   USE_DFINE, DFINE_PLATFORM_ONLY, DFINE_PLATFORM_CONF, SUPERRES,
+#   SUPERRES_MODEL, SUPERRES_SCALE, SAMPLE_FPS, MAX_UPLOAD_MB, STREAM_SOURCE,
+#   STREAM_SOURCE_SHORE, STREAM_SOURCE_POLE, HOST, PORT
 #
 # Select a different file with AQUAGUARD_CONFIG=/path/to/file.yaml
 # or `python video_processor.py --config ...`.
 
 detector:
-  # Stock COCO D-FINE ONNX (person, boat, surfboard, ...). It is well
-  # calibrated for beach/surface footage. Point at models/dfine_swimmer with
-  # DFINE_ONNX if you need the custom swimmer classes (lower conf to ~0.25,
-  # because that model's scores are much lower).
+  # Hybrid default: YOLO best.pt (YOLO26x, classes drowning/swimming) supplies
+  # person + drowning boxes; D-FINE runs in platform-only mode to supply
+  # boat/surfboard platform boxes for risk suppression.
+  # Set use_dfine: false for YOLO-only, or dfine_platform_only: false for the
+  # legacy D-FINE + YOLO person ensemble.
+  use_dfine: true
+  use_yolo: true
+  dfine_platform_only: true
+  dfine_platform_conf: 0.40
+  platform_box_confirm_hits: 2   # platform box must persist this many frames
+  yolo_model: best.pt
+  yolo_conf: 0.02          # raw YOLO floor; final person thresholds are conf / conf_far
+  yolo_imgsz: 640
+  yolo_device: null        # null = auto (CUDA if available, else CPU)
+  yolo_drowning_alert_conf: 0.30   # best.pt drowning boxes are often 0.25-0.50
+  yolo_drowning_confirm_hits: 2     # sustained confirmed hits before direct escalation
+  yolo_drowning_min_risk_score: 0.20  # surface scenes need temporal-model agreement
+  yolo_drowning_min_water_ratio: 0.20 # ignore YOLO drowning cues on dry land
+  YOLO_DROWNING_EMA_ALPHA: 0.50      # smoothed per-track YOLO score (single spikes damped)
+  yolo_drowning_exit_conf: 0.20      # hysteresis: keep escalation until score drops below
+  # Track-level observe-then-decide confirmation: while a suspicious track is
+  # being observed the model keeps its DROWNING/DISTRESS judgement but does
+  # not alert yet. If the tracked person moves to another location
+  # (camera-compensated) they are confirmed as a swimmer and false drowning
+  # alerts are suppressed; if the observation window ends with no location
+  # change the deferred alert fires. Acute distress cues still win. Disable
+  # with swimming_track_override: false.
+  swimming_track_override: true
+  swimming_move_min_body_lengths: 1.0
+  swimming_move_min_observations: 2
+  swimming_observe_seconds: 1.5
+  swimming_observe_min_observations: 3
+  swimming_forward_window_seconds: 6.0
+  swimming_forward_min_observations: 4
+  swimming_forward_min_net_body_lengths: 0.75
+  swimming_forward_min_straightness: 0.50
+  swimming_horizontal_max_angle_deg: 40.0
+  swimming_horizontal_min_pose_observations: 3
+  swimming_horizontal_aspect_ratio: 1.35
+  swimming_horizontal_min_motion_body_lengths: 0.50
+  # Person tracker. ByteTrack (Kalman + global association) prevents track-ID
+  # churn on the same person. Thresholds are lowered from stock 0.25 because
+  # best.pt emits real people at 0.10-0.40; buffer 3 matches max_age at 2 FPS.
+  # Set tracker: custom to restore the legacy IoU + distance PersonTracker.
+  tracker: bytetrack
+  bytetrack_high_thresh: 0.10
+  bytetrack_low_thresh: 0.05
+  bytetrack_new_track_thresh: 0.10
+  bytetrack_match_thresh: 0.8
+  bytetrack_track_buffer: 3
+  bytetrack_fuse_score: false
+  # Optional separate tube/flotation detector (YOLO checkpoint). Leave the
+  # path empty to disable it; no tube class is present in shipped checkpoints.
+  # When set, a tube box must persist for tube_confirm_hits frames and overlap
+  # a confirmed person for tube_overlap_hits observations. Only then, and only
+  # for calm/upright posture with NO active distress cue, is DROWNING/DISTRESS
+  # downgraded to NORMAL. Boats/platforms use the separate platform path above.
+  tube_model_path: ""
+  tube_conf: 0.25
+  tube_imgsz: 640
+  tube_device: null
+  tube_confirm_hits: 2
+  tube_overlap_hits: 2
+  tube_min_overlap: 0.20
+  # Stock COCO D-FINE ONNX platform detector (boat / surfboard). For the
+  # legacy D-FINE person ensemble keep this path and set
+  # dfine_platform_only: false. The optional models/dfine_swimmer checkpoint
+  # has buoy/life_saving_appliances classes, but at 0.20 it emitted 44-257
+  # false platform boxes per frame on bundled clips; validate before using.
   onnx: models/dfine_s_coco.onnx
-  conf: 0.45              # near / short-distance threshold (also fixed mode)
+  conf: 0.15              # YOLO near / short-distance person threshold (best.pt runs low)
   # Distance-adaptive confidence: this lets one config handle a long-distance
   # camera (small people) and a short-distance camera (large people).
   #   far/small boxes  -> conf_far
@@ -26,7 +104,7 @@ detector:
   #   in-between sizes -> linear blend
   # Set distance_adaptive: false to use one fixed `conf` for every box.
   distance_adaptive: true
-  conf_far: 0.20           # long-distance / small-person threshold
+  conf_far: 0.10           # long-distance / small-person threshold
   far_box_ratio: 0.12      # box height / frame height below this = "far"
   near_box_ratio: 0.28     # box height / frame height above this = "near"
   # Camera role. "shore" runs the full drowning pipeline. Use
@@ -40,16 +118,6 @@ detector:
   pose: models/pose_landmarker_lite.task
   batch_size: 8            # tiles per ONNX call (lower on small RAM)
   tta: false               # horizontal-flip test-time augmentation (slower)
-  # Required D-FINE + YOLO ensemble (always on): YOLO runs alongside D-FINE
-  # on the same frame. Person boxes are fused and boat/ship/platform boxes
-  # are unioned. Point yolo_model at a fine-tuned checkpoint with a
-  # `drowning` class to enable direct drowning classification; the stock
-  # COCO yolo11s.pt only supplies person/boat/surfboard detections.
-  yolo_model: yolo11s.pt
-  yolo_conf: 0.05
-  yolo_imgsz: 640
-  yolo_device: null        # null = auto (CUDA if available, else CPU)
-  yolo_drowning_alert_conf: 0.60
   overlap: 0.18            # tile overlap fraction for large frames
   tile_w: null             # null = auto from frame size
   tile_h: null
@@ -59,10 +127,15 @@ detector:
   use_learned_risk_model: true
 
   # Temporal drowningpackage model (BiGRU + scale-invariant rules over 6s window).
+  # Keep the temporal cue below DISTRESS so motion/pose cues must corroborate
+  # it; 0.70 alone produced false DISTRESS alarms on the busy beach clip.
   drowning_package: models/drowningpackage
   use_drowning_package: true
   drowning_package_mode: fused   # fused | gru | rule
-  drowning_package_weight: 0.70
+  drowning_package_weight: 0.35
+  # Consecutive confirmed DISTRESS/DROWNING observations before an alert and
+  # its snapshot are emitted (2 samples at 2 fps = ~1 s).
+  alert_confirm_hits: 2
 
   # Optional appearance classifier trained on cropped persons (Swimming vs
   # Distress). Train it with tools/train_behavior_classifier.py, then set
@@ -105,6 +178,10 @@ geofence:
   # Zones/timing still live in configs/geofence.json for pole use.
   enabled: false
   config_file: configs/geofence.json
+  # Passengers must overlap a platform for this many consecutive frames
+  # before DROWNING/DISTRESS risk is suppressed (one-frame false boxes stay
+  # harmless).
+  platform_confirm_hits: 2
 
 server:
   host: 127.0.0.1

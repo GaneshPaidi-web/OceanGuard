@@ -7,7 +7,8 @@ Stages
 ------
 1. ``UnderwaterPreprocessor``  scene detection + colour/contrast repair
 2. ``WaterMaskEstimator``      is this person actually in the water?
-3. D-FINE-S ONNX               tiled, batched person detection (no YOLO)
+3. YOLO detector (``best.pt``)   person + drowning risk classification
+   D-FINE-S ONNX platform detector (boat / surfboard boxes only)
 4. ``SonarDetector``           classical blob detector fused on sonar frames
 5. ``PersonTracker``           multi-object tracking + motion features
 6. ``DrowningClassifier``      MediaPipe pose + temporal ``RiskEngine``
@@ -62,6 +63,7 @@ from geofence import (
 )
 from risk_engine import RiskEngine, _noisy_or
 from sonar_detector import SonarDetector, fuse_detections, is_probably_sonar
+from swimming_tracker import SwimmingTrackConfirmer
 from underwater_preprocessor import UnderwaterPreprocessor
 from water_mask import WaterMaskEstimator
 
@@ -120,11 +122,157 @@ def _is_platform_label(name: str) -> bool:
     return any(
         k in low
         for k in (
-            "boat", "surfboard", "surf board", "jetski", "jet ski", "kayak",
-            "ship", "vessel", "dinghy", "raft", "paddleboard",
-            "paddle board", "platform",
+            "boat", "surfboard", "surf board", "bodyboard", "jetski",
+            "jet ski", "kayak", "ship", "vessel", "dinghy", "raft",
+            "paddleboard", "paddle board", "platform", "buoy", "lifebuoy",
+            "life buoy", "life_saving", "life saving", "life_ring",
+            "life ring", "swim ring", "swim_ring", "inner tube",
+            "float tube", "floating tube", "floating", "inflatable",
+            "tube",
         )
     )
+
+
+def _is_tube_label(name: str) -> bool:
+    """Class names accepted from the optional separate tube detector."""
+    low = (name or "").lower()
+    return any(
+        k in low
+        for k in (
+            "flotation", "floatie", "floaty", "swim_tube", "swim tube",
+            "float tube", "floating tube", "inner tube", "swim ring",
+            "swim_ring", "lifebuoy", "life buoy", "life_ring", "life ring",
+            "life_saving", "life saving", "pool float", "inflatable",
+            "tube",
+        )
+    )
+
+
+def _box_overlap_coefficient(a: Sequence[float], b: Sequence[float]) -> float:
+    """Intersection area divided by the smaller box area."""
+    ax1, ay1, ax2, ay2 = [float(v) for v in a[:4]]
+    bx1, by1, bx2, by2 = [float(v) for v in b[:4]]
+    iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    ih = max(0.0, min(ay2, by2) - max(ay1, by1))
+    inter = iw * ih
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    smaller = min(area_a, area_b)
+    return inter / smaller if smaller > 0.0 else 0.0
+
+
+# Active distress cues that override tube suppression.  Calm/sleeping cues
+# such as inactivity, horizontal_no_progress, no_forward_progress, bobbing,
+# learned_model and drowning_package are intentionally NOT blockers: those
+# are the cues that produce tube false alarms.  Pose loss IS kept as a guard
+# so a child slipping/falling off a tube is not suppressed.  The thresholds
+# below only block when an actual struggle/submersion/face-down signal is
+# present.
+TUBE_ACTIVE_DISTRESS_CUES = {
+    "struggle": 0.30,
+    "sinking": 0.35,
+    "head_submerged": 0.45,
+    "head_below": 0.45,
+    "pose_lost": 0.40,
+    "mouth_at_water": 0.15,
+    "face_down": 0.20,
+    "arm_push_down": 0.20,
+    "arm_flail": 0.25,
+    "arm_raised": 0.25,
+    "distress_gesture": 0.25,
+    "submerge_resurface": 0.30,
+    "movement_stop": 0.20,
+    "balance_loss": 0.25,
+    "sudden_movement": 0.15,
+    "appearance_drowning": 0.35,
+}
+
+# On-tube calm posture: resting/lying on the tube (near-horizontal) OR sitting
+# / floating upright in it.  Diagonal, face-down, head-below-hip, or low
+# visibility poses are not treated as confirmed calm.
+TUBE_HORIZONTAL_MAX_DEG = 45.0
+TUBE_UPRIGHT_MIN_DEG = 55.0
+TUBE_MIN_CALM_VISIBILITY = 0.20
+
+
+def _has_active_distress_cue(clf) -> bool:
+    """True when a classification has a real struggle/submersion cue.
+
+    Calm/sleeping cues (inactivity, bobbing, horizontal_no_progress, temporal
+    package, learned model) deliberately do not block safe tube suppression.
+    """
+    cues = getattr(clf, "cues", None) or {}
+    for name, threshold in TUBE_ACTIVE_DISTRESS_CUES.items():
+        try:
+            value = float(cues.get(name, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value >= float(threshold):
+            return True
+    features = getattr(clf, "features", None) or {}
+    try:
+        face_down = float(features.get("face_down", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        face_down = 0.0
+    return face_down >= 0.5
+
+
+def _is_calm_on_tube(clf) -> bool:
+    """True only for a visible, resting/upright posture on a flotation tube.
+
+    Lying/resting (near-horizontal) and sitting/upright are both accepted;
+    diagonal posture, low pose visibility, head-below-hip, or face-down
+    detections are treated as unconfirmed and never suppress an alert.
+    """
+    try:
+        visibility = float(
+            getattr(clf, "pose_visibility_fraction", 0.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        visibility = 0.0
+    if visibility < TUBE_MIN_CALM_VISIBILITY:
+        return False
+    if bool(getattr(clf, "head_below_hip", False)):
+        return False
+    features = getattr(clf, "features", None) or {}
+    try:
+        if float(features.get("face_down", 0.0) or 0.0) >= 0.5:
+            return False
+    except (TypeError, ValueError):
+        return False
+    try:
+        angle = abs(float(getattr(clf, "body_angle_deg", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return False
+    return (
+        angle <= TUBE_HORIZONTAL_MAX_DEG
+        or angle >= TUBE_UPRIGHT_MIN_DEG
+    )
+
+
+# Acute distress cues that must still escalate even after a track has shown
+# swimming motion/posture (e.g. a swimmer who later goes under or stops
+# moving).  Routine horizontal-swimming cues are deliberately absent.
+SWIM_OVERRIDE_BLOCKING_CUES = {
+    "inactivity": 0.40,
+    "sinking": 0.35,
+    "head_submerged": 0.45,
+    "movement_stop": 0.35,
+    "pose_lost": 0.45,
+}
+
+
+def _has_acute_drowning_cue(clf) -> bool:
+    """True when acute distress cues should override a swimming-track latch."""
+    cues = getattr(clf, "cues", None) or {}
+    for name, threshold in SWIM_OVERRIDE_BLOCKING_CUES.items():
+        try:
+            value = float(cues.get(name, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value >= float(threshold):
+            return True
+    return False
 
 
 def distance_confidence_threshold(
@@ -561,6 +709,306 @@ class PersonTracker:
 
 
 # --------------------------------------------------
+# BYTETRACK PERSON TRACKER
+# --------------------------------------------------
+
+FALLBACK_TRACK_ID_BASE = 1_000_000
+
+
+class ByteTrackPersonTracker(PersonTracker):
+    """ByteTrack association with the pipeline's motion/confirmation state.
+
+    Ultralytics' ``BYTETracker`` supplies Kalman-predicted, globally
+    associated track IDs.  This wrapper keeps the pipeline contract that every
+    detection receives an assignment and preserves the existing per-track
+    confirmation and motion features (speed, stationary time, sudden movement).
+
+    Two details matter for low-confidence person detection at 2 FPS:
+
+    * ByteTrack normally withholds a new track's ID until its second matching
+      frame.  Those unconfirmed tracklets are exposed here immediately so a
+      person keeps one ID from their first detection.
+    * If a detection is outside ByteTrack's association (for example a score
+      below the configured high threshold or a duplicate-pool suppression),
+      the old IoU/distance matcher re-associates it against existing wrapper
+      tracks, or allocates a fallback ID in a separate high range.  No
+      detection is silently dropped.
+    """
+
+    def __init__(
+        self,
+        max_age: int = 3,
+        iou_threshold: float = 0.10,
+        *,
+        high_thresh: float = 0.10,
+        low_thresh: float = 0.05,
+        new_track_thresh: float = 0.10,
+        match_thresh: float = 0.8,
+        track_buffer: int = 3,
+        fuse_score: bool = False,
+    ):
+        super().__init__(max_age=max_age, iou_threshold=iou_threshold)
+        track_buffer = max(0, int(track_buffer))
+        self._state_max_age = max(int(max_age), track_buffer)
+        self._fallback_next_id = FALLBACK_TRACK_ID_BASE
+        low_thresh = min(float(low_thresh), float(high_thresh))
+        self._bt_settings = {
+            "tracker_type": "bytetrack",
+            "track_high_thresh": float(high_thresh),
+            "track_low_thresh": float(low_thresh),
+            "new_track_thresh": float(new_track_thresh),
+            "track_buffer": track_buffer,
+            "match_thresh": float(match_thresh),
+            "fuse_score": bool(fuse_score),
+        }
+        self._bt = self._new_bytetrack()
+
+    def _new_bytetrack(self):
+        from types import SimpleNamespace
+
+        from ultralytics.trackers.byte_tracker import BYTETracker
+
+        return BYTETracker(SimpleNamespace(**self._bt_settings))
+
+    def _next_fallback_id(self) -> int:
+        tid = self._fallback_next_id
+        self._fallback_next_id += 1
+        return tid
+
+    def _byte_track_ids(self, detections) -> Dict[int, int]:
+        """Run BYTETracker once and return ``{detection_index: track_id}``."""
+        from ultralytics.engine.results import Boxes
+
+        if detections:
+            data = np.asarray(
+                [
+                    [
+                        float(det["box"][0]),
+                        float(det["box"][1]),
+                        float(det["box"][2]),
+                        float(det["box"][3]),
+                        float(det.get("confidence", 1.0)),
+                        0.0,
+                    ]
+                    for det in detections
+                ],
+                dtype=np.float32,
+            )
+            height = max(1, int(math.ceil(float(data[:, 3].max()))))
+            width = max(1, int(math.ceil(float(data[:, 2].max()))))
+        else:
+            data = np.zeros((0, 6), dtype=np.float32)
+            height, width = 1, 1
+
+        output = self._bt.update(Boxes(data, (height, width)))
+        mapping: Dict[int, int] = {}
+        if output is not None and getattr(output, "size", 0):
+            rows = np.asarray(output)
+            if rows.ndim == 2 and rows.shape[1] >= 8:
+                for row in rows:
+                    try:
+                        idx = int(round(float(row[7])))
+                        tid = int(round(float(row[4])))
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= idx < len(detections) and tid > 0:
+                        mapping[idx] = tid
+
+        # Confirmed tracks are in the update() output; newly created
+        # (not-yet-activated) tracklets still live in tracked_stracks and
+        # already carry their ByteTrack ID and current detection index.
+        for track in getattr(self._bt, "tracked_stracks", []):
+            try:
+                idx = int(getattr(track, "idx", -1))
+                tid = int(getattr(track, "track_id", 0))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(detections) and tid > 0:
+                mapping.setdefault(idx, tid)
+        return mapping
+
+    def _assign_unmapped_detections(
+        self, detections, mapping: Dict[int, int]
+    ) -> None:
+        unmapped = [
+            idx for idx in range(len(detections)) if idx not in mapping
+        ]
+        if not unmapped:
+            return
+
+        used_ids = set(mapping.values())
+        candidates = []
+        for tid, track in self.tracks.items():
+            if tid in used_ids:
+                continue
+            predicted = self._predicted_box(track)
+            for idx in unmapped:
+                score = self.match_score(predicted, detections[idx]["box"])
+                if score is not None:
+                    candidates.append((score, tid, idx))
+        candidates.sort(reverse=True)
+        for _score, tid, idx in candidates:
+            if tid in used_ids or idx in mapping:
+                continue
+            mapping[idx] = tid
+            used_ids.add(tid)
+
+        for idx in unmapped:
+            if idx not in mapping:
+                tid = self._next_fallback_id()
+                mapping[idx] = tid
+                used_ids.add(tid)
+
+    def update(self, detections, timestamp):
+        mapping = self._byte_track_ids(detections)
+        self._assign_unmapped_detections(detections, mapping)
+
+        assignments: Dict[int, dict] = {}
+        matched_ids = set()
+        for idx, det in enumerate(detections):
+            tid = int(mapping[idx])
+            if tid in matched_ids:
+                tid = self._next_fallback_id()
+            matched_ids.add(tid)
+
+            track = self.tracks.get(tid)
+            if track is None:
+                center = self.center(det["box"])
+                self.tracks[tid] = {
+                    "box": det["box"],
+                    "hits": 1,
+                    "consecutive_hits": 1,
+                    "missed": 0,
+                    "confirmed": False,
+                    "history": deque([(timestamp, center)]),
+                    "previous_speed": 0.0,
+                    "previous_smoothed_speed": 0.0,
+                    "stationary_since": None,
+                    "velocity": (0.0, 0.0),
+                    "created": timestamp,
+                    "last_update": timestamp,
+                }
+                assignments[idx] = {
+                    "track_id": tid,
+                    "confirmed": False,
+                    "consecutive_hits": 1,
+                    "movement_status": "INSUFFICIENT_HISTORY",
+                    "speed": 0.0,
+                    "stationary_duration": 0.0,
+                    "sudden_movement": False,
+                    "track_age": 0.0,
+                }
+                continue
+
+            if track["missed"] == 0:
+                track["consecutive_hits"] += 1
+            else:
+                track["consecutive_hits"] = 1
+
+            old_center = self.center(track["box"])
+            new_center = self.center(det["box"])
+            dt = max(
+                1e-3,
+                timestamp - track.get("last_update", timestamp - 0.5),
+            )
+            old_velocity = track.get("velocity", (0.0, 0.0))
+            track["velocity"] = (
+                0.5 * old_velocity[0]
+                + 0.5 * (new_center[0] - old_center[0]) / dt,
+                0.5 * old_velocity[1]
+                + 0.5 * (new_center[1] - old_center[1]) / dt,
+            )
+
+            track["hits"] += 1
+            track["missed"] = 0
+            track["box"] = det["box"]
+            track["last_update"] = timestamp
+            track["history"].append((timestamp, new_center))
+
+            status, speed, stat_dur, sudden = self.movement_status(
+                track, timestamp
+            )
+            if track["consecutive_hits"] >= CONFIRM_HITS:
+                track["confirmed"] = True
+
+            assignments[idx] = {
+                "track_id": tid,
+                "confirmed": track["confirmed"],
+                "consecutive_hits": track["consecutive_hits"],
+                "movement_status": status,
+                "speed": speed,
+                "stationary_duration": stat_dur,
+                "sudden_movement": sudden,
+                "track_age": timestamp - track["created"],
+            }
+
+        for tid, track in self.tracks.items():
+            if tid not in matched_ids:
+                track["missed"] += 1
+                track["consecutive_hits"] = 0
+                track["velocity"] = (0.0, 0.0)
+
+        expired = [
+            tid
+            for tid, track in self.tracks.items()
+            if track["missed"] > self._state_max_age
+        ]
+        for tid in expired:
+            del self.tracks[tid]
+
+        return assignments
+
+    def reset(self):
+        super().reset()
+        self._fallback_next_id = FALLBACK_TRACK_ID_BASE
+        self._bt = self._new_bytetrack()
+
+
+def create_person_tracker(config) -> PersonTracker:
+    """Build the configured person tracker backend.
+
+    ``tracker: bytetrack`` (default) uses Kalman/ByteTrack association;
+    ``tracker: custom`` keeps the legacy constant-velocity IoU tracker.
+    """
+    backend = str(getattr(config, "tracker", "bytetrack") or "bytetrack")
+    backend = backend.strip().lower().replace("-", "_")
+    if backend in ("bytetrack", "byte_track", "byte"):
+        try:
+            return ByteTrackPersonTracker(
+                max_age=int(config.max_age),
+                high_thresh=float(
+                    getattr(config, "bytetrack_high_thresh", 0.10)
+                ),
+                low_thresh=float(
+                    getattr(config, "bytetrack_low_thresh", 0.05)
+                ),
+                new_track_thresh=float(
+                    getattr(config, "bytetrack_new_track_thresh", 0.10)
+                ),
+                match_thresh=float(
+                    getattr(config, "bytetrack_match_thresh", 0.8)
+                ),
+                track_buffer=int(
+                    getattr(config, "bytetrack_track_buffer", 3)
+                ),
+                fuse_score=bool(
+                    getattr(config, "bytetrack_fuse_score", False)
+                ),
+            )
+        except ImportError as exc:  # pragma: no cover - dependency guard
+            print(
+                "[DetectionPipeline] WARNING: ultralytics ByteTrack "
+                f"unavailable ({exc}); falling back to PersonTracker."
+            )
+    elif backend not in ("custom", "person", "legacy"):
+        print(
+            f"[DetectionPipeline] WARNING: unknown tracker '{backend}'; "
+            "falling back to PersonTracker."
+        )
+    return PersonTracker(max_age=int(config.max_age))
+
+
+# --------------------------------------------------
 # PIPELINE CONFIG
 # --------------------------------------------------
 
@@ -569,30 +1017,101 @@ class PipelineConfig:
     onnx_path: str = "models/dfine_s_coco.onnx"
     pose_model_path: str = "models/pose_landmarker_lite.task"
     max_age: int = 3
+    # Tracker backend: ``bytetrack`` (Kalman/ByteTrack IDs) or ``custom``
+    # (legacy IoU + distance PersonTracker).  The adapted ByteTrack values
+    # match the pipeline's low person-confidence floor at 2 FPS.
+    tracker: str = "bytetrack"
+    bytetrack_high_thresh: float = 0.10
+    bytetrack_low_thresh: float = 0.05
+    bytetrack_new_track_thresh: float = 0.10
+    bytetrack_match_thresh: float = 0.8
+    bytetrack_track_buffer: int = 3
+    bytetrack_fuse_score: bool = False
     tile_w: Optional[int] = None
     tile_h: Optional[int] = None
     overlap: float = OVERLAP
     batch_size: int = 8
     tta: bool = False
-    # Mandatory D-FINE + YOLO ensemble. YOLO runs alongside D-FINE on the
-    # same frame; person boxes are fused with probabilistic agreement scoring
-    # and platform boxes (boat/ship/surfboard) are unioned for geofence
-    # exclusion. `yolo_model_path` can point at any Ultralytics checkpoint;
-    # custom classes like `drowning` / `swimming` / `ship` are mapped by name.
+    # Detector routing. YOLO (fine-tuned ``best.pt``) runs person/drowning
+    # detection. D-FINE runs alongside it in platform-only mode to supply
+    # boat/ship/floating-object boxes for risk suppression; set
+    # dfine_platform_only=False to restore the legacy D-FINE + YOLO person
+    # ensemble.
+    use_dfine: bool = True
     use_yolo: bool = True
-    yolo_model_path: str = "yolo11s.pt"
-    yolo_conf: float = 0.05
+    dfine_platform_only: bool = True
+    # Conservative floor for D-FINE platform boxes. Stock COCO D-FINE is used
+    # by default because it only emits a few boat/surfboard boxes at 0.40 on
+    # the bundled clips; the optional dfine_swimmer checkpoint emits hundreds
+    # of low-confidence platform boxes and must not be used at 0.20.
+    dfine_platform_conf: float = 0.40
+    # A platform box must be seen this many consecutive frames before it can
+    # suppress a person's DROWNING/DISTRESS risk. One-frame false boat /
+    # surfboard boxes otherwise hide genuine swimmers for the grace period.
+    platform_box_confirm_hits: int = 2
+    # Optional separate small YOLO tube/flotation detector. Empty path disables
+    # it (default until a validated checkpoint is trained). The tube must
+    # persist for tube_confirm_hits frames and overlap the person for
+    # tube_overlap_hits consecutive confirmed observations before it can
+    # suppress risk; even then, calm posture + no active distress cues are
+    # required.
+    tube_model_path: str = ""
+    tube_conf: float = 0.25
+    tube_imgsz: int = 640
+    tube_device: Optional[str] = None
+    tube_confirm_hits: int = 2
+    tube_overlap_hits: int = 2
+    tube_min_overlap: float = 0.20
+    yolo_model_path: str = "best.pt"
+    # best.pt outputs fairly low scores for real people (often 0.10-0.40);
+    # this is the raw detector floor, while final boxes use conf/conf_far.
+    yolo_conf: float = 0.02
     yolo_imgsz: int = 640
     yolo_device: Optional[str] = None
     # Confidence for a custom YOLO `drowning` class to escalate the risk level
     # directly (0.0 disables the direct escalation; the label is still logged).
-    yolo_drowning_alert_conf: float = 0.60
+    # best.pt drowning scores for real events are often 0.25-0.50.
+    yolo_drowning_alert_conf: float = 0.30
+    # Direct YOLO escalation must be sustained across this many consecutive
+    # confirmed observations (2 samples at 2 fps = ~1 s), must have water
+    # context, and on surface scenes must agree with the temporal risk model.
+    yolo_drowning_confirm_hits: int = 2
+    yolo_drowning_min_risk_score: float = 0.20
+    yolo_drowning_min_water_ratio: float = 0.20
+    # EMA smoothing of the per-track YOLO drowning score. A single noisy
+    # frame cannot reach the alert threshold on its own (alpha 0.50 needs
+    # roughly two frames to build up and damps isolated spikes).
+    yolo_drowning_ema_alpha: float = 0.50
+    # Hysteresis for direct YOLO escalation: once a track is escalated to
+    # DROWNING, keep it while the smoothed score stays above this lower
+    # threshold; drop the direct escalation below it.
+    yolo_drowning_exit_conf: float = 0.20
+    # Track-level observe-then-decide confirmation.  While a suspicious track
+    # is being observed the model keeps its DROWNING/DISTRESS judgement but no
+    # alert fires yet.  If the tracked person moves to another location
+    # (camera-compensated displacement) the track is confirmed as a swimmer;
+    # if the observation window ends with no location change the deferred
+    # drowning/distress alert is allowed to fire.  Acute distress cues still
+    # win after swimming.
+    swimming_track_override: bool = True
+    swimming_move_min_body_lengths: float = 1.0
+    swimming_move_min_observations: int = 2
+    swimming_observe_seconds: float = 1.5
+    swimming_observe_min_observations: int = 3
+    swimming_forward_window_seconds: float = 6.0
+    swimming_forward_min_observations: int = 4
+    swimming_forward_min_net_body_lengths: float = 0.75
+    swimming_forward_min_straightness: float = 0.50
+    swimming_horizontal_max_angle_deg: float = 40.0
+    swimming_horizontal_min_pose_observations: int = 3
+    swimming_horizontal_aspect_ratio: float = 1.35
+    swimming_horizontal_min_motion_body_lengths: float = 0.50
     det_conf: Optional[float] = None
     # Distance-adaptive confidence: far/small boxes use ``conf_far``, near/
     # large boxes use ``det_conf``. This is opt-in at the code level; the
-    # shipped YAML enables it.
+    # shipped YAML enables it. best.pt scores real people as low as ~0.10.
     distance_adaptive: bool = False
-    conf_far: float = 0.30
+    conf_far: float = 0.10
     far_box_ratio: float = 0.12
     near_box_ratio: float = 0.28
     # Camera profile. ``shore`` runs the full drowning pipeline; ``pole``
@@ -620,10 +1139,18 @@ class PipelineConfig:
     superres_max_side: int = 640
     superres_sharpen: bool = True
     superres_clahe: bool = False
+    # Temporal drowningpackage model (BiGRU + rules over 6s track window).
     drowning_package_dir: str = "models/drowningpackage"
     use_drowning_package: bool = True
     drowning_package_mode: str = "fused"
-    drowning_package_weight: float = 0.70
+    # Keep the temporal model's cue below DISTRESS_ENTER (0.36) so it must be
+    # corroborated by motion/pose cues. At 0.70 the busy-beach clip produced
+    # many temporal-only false DISTRESS alarms.
+    drowning_package_weight: float = 0.35
+    # Require this many consecutive confirmed alert-worthy observations
+    # (DISTRESS/DROWNING) before recording/emitting a risk alert. This also
+    # delays the alert snapshot to the confirmed frame.
+    alert_confirm_hits: int = 2
     alert_cooldown: float = ALERT_COOLDOWN_SECONDS
     geofence: Optional[dict] = None
 
@@ -682,7 +1209,30 @@ class DetectionPipeline:
             drowning_package_mode=config.drowning_package_mode,
             drowning_package_weight=config.drowning_package_weight,
         )
-        self._tracker = PersonTracker(max_age=config.max_age)
+        self._tracker = create_person_tracker(config)
+        self._swim_confirmer = SwimmingTrackConfirmer(
+            enabled=config.swimming_track_override,
+            move_min_body_lengths=config.swimming_move_min_body_lengths,
+            move_min_observations=config.swimming_move_min_observations,
+            observe_seconds=config.swimming_observe_seconds,
+            observe_min_observations=config.swimming_observe_min_observations,
+            forward_window_seconds=config.swimming_forward_window_seconds,
+            forward_min_observations=config.swimming_forward_min_observations,
+            forward_min_net_body_lengths=(
+                config.swimming_forward_min_net_body_lengths
+            ),
+            forward_min_straightness=(
+                config.swimming_forward_min_straightness
+            ),
+            horizontal_max_angle_deg=config.swimming_horizontal_max_angle_deg,
+            horizontal_min_pose_observations=(
+                config.swimming_horizontal_min_pose_observations
+            ),
+            horizontal_aspect_ratio=config.swimming_horizontal_aspect_ratio,
+            motion_min_path_body_lengths=(
+                config.swimming_horizontal_min_motion_body_lengths
+            ),
+        )
         self._geofence = Geofence.from_config(
             config.geofence, base_dir=Path(__file__).resolve().parent
         )
@@ -702,6 +1252,13 @@ class DetectionPipeline:
         self._yolo_drowning_ids: set = set()
         self._yolo_platform_ids: set = set()
         self._yolo_lock = threading.Lock()
+        # Optional separate tube/flotation detector state.
+        self._tube_model = None
+        self._tube_names: Dict[int, str] = {}
+        self._tube_ids: set = set()
+        self._tube_lock = threading.Lock()
+        self._tube_history: List[dict] = []
+        self._tube_person_hits: Dict[int, int] = {}
         self._session_lock = threading.Lock()
         self._detect_pool = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="ocean-detect"
@@ -713,15 +1270,28 @@ class DetectionPipeline:
         self._last_levels: Dict[int, str] = {}
         self._last_alert_time: Dict[Tuple[int, str], float] = {}
         self._alert_lock = threading.Lock()
+        # Direct YOLO drowning persistence per track, persistent platform
+        # box history used before platform suppression, and EMA/hysteresis
+        # state for direct YOLO escalation.
+        self._yolo_drowning_hits: Dict[int, int] = {}
+        self._yolo_drowning_ema: Dict[int, float] = {}
+        self._yolo_drowning_active: set = set()
+        self._alert_hits: Dict[int, int] = {}
+        self._platform_history: List[dict] = []
         self._prev_motion_gray: Optional[np.ndarray] = None
         self._prev_motion_time: Optional[float] = None
         self._prev_gray: Optional[np.ndarray] = None
 
         self.alerts: List[dict] = []
 
-        self._load_model(config.onnx_path)
+        # Load D-FINE only when explicitly requested (ensemble/legacy mode),
+        # or when YOLO is disabled so D-FINE is the only available detector.
+        if self.config.use_dfine or not self.config.use_yolo:
+            self._load_model(config.onnx_path)
         if self.config.use_yolo:
             self._load_yolo_model(config.yolo_model_path)
+        if str(self.config.tube_model_path or "").strip():
+            self._load_tube_model(self.config.tube_model_path)
 
     # --------------------------------------------------
     # CAMERA MOTION ESTIMATION
@@ -875,7 +1445,7 @@ class DetectionPipeline:
         except Exception as exc:
             raise FileNotFoundError(
                 f"YOLO model could not be loaded: {model_path} ({exc}). "
-                "Place yolo11s.pt in the project root or set YOLO_MODEL to "
+                "Place best.pt in the project root or set YOLO_MODEL to "
                 "a local checkpoint."
             ) from exc
         names = getattr(model, "names", {}) or {}
@@ -908,11 +1478,262 @@ class DetectionPipeline:
         }
         self._yolo_model = model
         print(
-            f"[DetectionPipeline] YOLO ensemble model loaded: {path} "
+            f"[DetectionPipeline] YOLO model loaded: {path} "
             f"(person={sorted(self._yolo_person_ids)}, "
             f"drowning={sorted(self._yolo_drowning_ids)}, "
             f"platform={sorted(self._yolo_platform_ids)})"
         )
+
+    def _load_tube_model(self, model_path: str):
+        """Load the optional separate tube/flotation detector.
+
+        The model is independent of the person/platform detectors so a small
+        dedicated checkpoint can supply tube boxes without changing the main
+        person/drowning model. It is only loaded when ``tube_model_path`` is
+        configured. A configured but unreadable checkpoint, or one with no
+        tube-like class names (``tube``, ``swim_tube``, ``flotation_device``,
+        ``floatie``, ``swim ring``, ...), is a hard error rather than a
+        silent no-op.
+        """
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError(
+                "ultralytics is required for the tube detector. "
+                "Install it with: pip install ultralytics"
+            ) from exc
+
+        path = self._resolve_model_path(model_path)
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Tube detector model not found: {model_path}. Place the "
+                "checkpoint in the project root/models or set TUBE_MODEL_PATH "
+                "to a local checkpoint."
+            )
+        try:
+            model = YOLO(str(path))
+        except Exception as exc:
+            raise FileNotFoundError(
+                f"Tube detector model could not be loaded: {model_path} "
+                f"({exc})."
+            ) from exc
+        names = getattr(model, "names", {}) or {}
+        if isinstance(names, (list, tuple)):
+            names = {i: str(v) for i, v in enumerate(names)}
+        else:
+            names = {int(k): str(v) for k, v in dict(names).items()}
+        tube_ids = {
+            i for i, n in names.items() if _is_tube_label(n)
+        }
+        if not tube_ids:
+            raise ValueError(
+                f"Tube detector model {model_path} has no flotation/tube "
+                f"classes (found {names})."
+            )
+        self._tube_model = model
+        self._tube_names = names
+        self._tube_ids = tube_ids
+        print(
+            f"[DetectionPipeline] Tube detector loaded: {path} "
+            f"(classes={sorted(tube_ids)}, names={names})"
+        )
+
+    def _persistent_platform_boxes(
+        self, platform_boxes: List[Sequence[float]]
+    ) -> List[List[float]]:
+        """Keep only platform boxes sustained across consecutive frames.
+
+        D-FINE occasionally emits a one-frame false boat / surfboard box. If
+        that box overlapped a swimmer it would trigger the platform grace
+        period and hide a genuine DROWNING/DISTRESS alert. Platform boxes are
+        matched to the previous frame by IoU and become eligible only after
+        ``platform_box_confirm_hits`` consecutive observations.
+        """
+        boxes = [
+            [float(v) for v in box[:4]]
+            for box in platform_boxes
+            if box is not None and len(box) >= 4
+        ]
+        required = max(1, int(self.config.platform_box_confirm_hits))
+        if required <= 1:
+            self._platform_history = [
+                {"box": box, "hits": required} for box in boxes
+            ]
+            return boxes
+
+        previous = self._platform_history
+        used: set = set()
+        history: List[dict] = []
+        confirmed: List[List[float]] = []
+        for box in boxes:
+            best_index = -1
+            best_iou = 0.0
+            for index, entry in enumerate(previous):
+                if index in used:
+                    continue
+                iou = calculate_iou(box, entry["box"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_index = index
+            if best_index >= 0 and best_iou >= 0.20:
+                hits = int(previous[best_index].get("hits", 0)) + 1
+                used.add(best_index)
+            else:
+                hits = 1
+            history.append({"box": box, "hits": hits})
+            if hits >= required:
+                confirmed.append(box)
+        self._platform_history = history
+        return confirmed
+
+    def _detect_tube_boxes(self, frame_bgr: np.ndarray) -> List[dict]:
+        """Run the optional tube detector on the raw colour frame.
+
+        Returns a list of ``{"box", "confidence", "tube_label", ...}`` dicts.
+        The model is trained independently of the person/drowning weights; it
+        contributes only tube context for guarded risk suppression.
+        """
+        if self._tube_model is None or not self._tube_ids:
+            return []
+        device = self.config.tube_device
+        if not device:
+            try:
+                import torch
+                device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            except Exception:
+                device = "cpu"
+        with self._tube_lock:
+            results = self._tube_model.predict(
+                source=frame_bgr,
+                conf=float(self.config.tube_conf),
+                imgsz=int(self.config.tube_imgsz),
+                classes=sorted(self._tube_ids),
+                iou=NMS_THRESHOLD,
+                device=device,
+                verbose=False,
+            )
+        if not results:
+            return []
+        result = results[0]
+        boxes = getattr(result, "boxes", None)
+        if boxes is None:
+            return []
+        height, width = frame_bgr.shape[:2]
+        detections: List[dict] = []
+        for box in boxes:
+            try:
+                conf = float(box.conf[0])
+                cls_id = int(box.cls[0])
+                xyxy = [float(v) for v in box.xyxy[0].tolist()]
+            except Exception:
+                continue
+            if cls_id not in self._tube_ids:
+                continue
+            x1 = max(0.0, min(float(width), xyxy[0]))
+            y1 = max(0.0, min(float(height), xyxy[1]))
+            x2 = max(0.0, min(float(width), xyxy[2]))
+            y2 = max(0.0, min(float(height), xyxy[3]))
+            if x2 - x1 < 2 or y2 - y1 < 2:
+                continue
+            name = self._tube_names.get(cls_id, str(cls_id))
+            detections.append({
+                "class_id": cls_id,
+                "confidence": conf,
+                "box": [x1, y1, x2, y2],
+                "source": "tube",
+                "tube_label": name,
+            })
+        return detections
+
+    def _persistent_tube_boxes(
+        self, tube_detections: List[dict]
+    ) -> List[dict]:
+        """Keep only tube boxes sustained across consecutive frames.
+
+        Mirrors the platform confirmation logic: a one-frame false tube box
+        cannot suppress a real drowning. Boxes are matched to the previous
+        frame by IoU and become eligible only after ``tube_confirm_hits``
+        consecutive observations.
+        """
+        items: List[dict] = []
+        for det in tube_detections or []:
+            if not isinstance(det, dict):
+                continue
+            box = det.get("box")
+            if box is None or len(box) < 4:
+                continue
+            item = dict(det)
+            item["box"] = [float(v) for v in box[:4]]
+            items.append(item)
+
+        required = max(1, int(self.config.tube_confirm_hits))
+        if required <= 1:
+            self._tube_history = [
+                {"box": item["box"], "hits": required} for item in items
+            ]
+            return items
+
+        previous = self._tube_history
+        used: set = set()
+        history: List[dict] = []
+        confirmed: List[dict] = []
+        for item in items:
+            box = item["box"]
+            best_index = -1
+            best_iou = 0.0
+            for index, entry in enumerate(previous):
+                if index in used:
+                    continue
+                iou = calculate_iou(box, entry["box"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_index = index
+            if best_index >= 0 and best_iou >= 0.20:
+                hits = int(previous[best_index].get("hits", 0)) + 1
+                used.add(best_index)
+            else:
+                hits = 1
+            history.append({"box": box, "hits": hits})
+            if hits >= required:
+                confirmed.append(item)
+        self._tube_history = history
+        return confirmed
+
+    def _tube_overlap(
+        self,
+        person_box: Sequence[float],
+        tube_boxes: Sequence,
+    ) -> float:
+        """Maximum overlap coefficient between a person and confirmed tubes."""
+        best = 0.0
+        for tube in tube_boxes or []:
+            box = tube.get("box") if isinstance(tube, dict) else tube
+            if box is None or len(box) < 4:
+                continue
+            value = _box_overlap_coefficient(person_box, box)
+            if value > best:
+                best = value
+        return float(best)
+
+    def _update_tube_state(
+        self,
+        track_id: int,
+        person_box: Sequence[float],
+        confirmed_track: bool,
+        tube_boxes: Sequence,
+    ) -> Tuple[float, int, bool]:
+        """Update per-track tube overlap persistence and return (overlap, hits, on_tube)."""
+        overlap = self._tube_overlap(person_box, tube_boxes)
+        min_overlap = max(0.0, float(self.config.tube_min_overlap))
+        overlap_ok = overlap > 0.0 and overlap >= min_overlap
+        if confirmed_track and overlap_ok:
+            hits = int(self._tube_person_hits.get(track_id, 0)) + 1
+        else:
+            hits = 0
+        self._tube_person_hits[track_id] = hits
+        required = max(1, int(self.config.tube_overlap_hits))
+        on_tube = bool(confirmed_track and overlap_ok and hits >= required)
+        return overlap, hits, on_tube
 
     # --------------------------------------------------
     # MAIN ENTRY POINT
@@ -975,11 +1796,28 @@ class DetectionPipeline:
         else:
             water = None
 
-        # 3. Detection (persons plus boat/surfboard/jetski/buoy boxes used for
-        #    geofence exclusion and drowningpackage near-object gating).
+        # 3. Detection (persons from YOLO + floating-object/platform boxes
+        #    from D-FINE for risk suppression and near-object gating).
+        # The fine-tuned YOLO best.pt was trained on raw colour frames;
+        # underwater dehazing / CLAHE can erase its detections, so it runs on
+        # the original frame. D-FINE keeps the preprocessed frame it was
+        # measured on. The legacy person-ensemble mode keeps both on the
+        # preprocessed frame.
+        yolo_frame = None
+        if self.config.use_yolo and (
+            not self.config.use_dfine or self.config.dfine_platform_only
+        ):
+            yolo_frame = frame_bgr
         detections, platform_boxes, other_boxes = self._detect_all(
-            pre.frame, det_floor, pre.scene_type
+            pre.frame, det_floor, pre.scene_type, yolo_frame=yolo_frame
         )
+        platform_boxes = self._persistent_platform_boxes(platform_boxes)
+
+        # Optional separate tube/flotation detector. Its confirmed boxes are
+        # only context for guarded suppression of calm on-tube tracks; they do
+        # not enter platform/geofence exclusion like boats or surfboards.
+        tube_detections = self._detect_tube_boxes(frame_bgr)
+        confirmed_tube_boxes = self._persistent_tube_boxes(tube_detections)
 
         # 4. Sonar fusion
         if (
@@ -1005,6 +1843,16 @@ class DetectionPipeline:
         for idx, det in enumerate(detections):
             info = assignments[idx]
             track_id = int(info["track_id"])
+            (
+                tube_overlap,
+                tube_hits,
+                on_tube,
+            ) = self._update_tube_state(
+                track_id=track_id,
+                person_box=det["box"],
+                confirmed_track=bool(info.get("confirmed", False)),
+                tube_boxes=confirmed_tube_boxes,
+            )
 
             in_water_ratio = None
             if water is not None:
@@ -1054,46 +1902,180 @@ class DetectionPipeline:
                     water_ratio=in_water_ratio,
                 )
 
+            # Track-level observe-then-decide evidence.  Accumulate the
+            # camera-compensated location history across the whole person
+            # track: a tracked person who changes location is a swimmer, while
+            # a person who stays at one location after the observation window
+            # keeps the model's drowning/distress alert.
+            swim_evidence = self._swim_confirmer.update(
+                track_id=track_id,
+                timestamp=timestamp,
+                box=det["box"],
+                camera_motion=camera_motion,
+                body_angle_deg=(
+                    float(pose.body_angle_deg) if pose is not None else None
+                ),
+                pose_visibility=(
+                    float(pose.visibility_fraction)
+                    if pose is not None else None
+                ),
+                limb_motion=(
+                    float(pose.arm_motion) + float(pose.leg_motion)
+                    if pose is not None else 0.0
+                ),
+            )
+            acute_distress = _has_acute_drowning_cue(clf)
+            swimming_override = bool(
+                self.config.classify_risk
+                and self.config.swimming_track_override
+                and swim_evidence.location_moved
+                and not acute_distress
+            )
+
             # Direct `drowning` / `struggling` / `distress` class from a
             # custom-trained YOLO checkpoint (the stock COCO YOLO11s has none).
-            # A confident class hit escalates the risk level; otherwise the
-            # label is recorded as an extra cue for the alert log.
+            # The raw per-frame score is EMA-smoothed per track. A confident
+            # smoothed score can escalate the risk level only after it is
+            # sustained across confirmed observations, has water context, and
+            # (on surface scenes) agrees with the temporal risk model. Once
+            # escalated, hysteresis keeps DROWNING while the smoothed score
+            # stays above `yolo_drowning_exit_conf`. The label is still
+            # recorded as a cue otherwise.
             yolo_drowning_score = float(
                 det.get("drowning_score", 0.0) or 0.0
             )
-            if yolo_drowning_score > 0.0 and self.config.classify_risk:
-                clf.cues = dict(clf.cues)
-                clf.cues["yolo_drowning"] = round(yolo_drowning_score, 3)
-                clf.reasons = list(clf.reasons)
-                yolo_label = det.get("yolo_label") or "drowning"
-                clf.reasons.append(
-                    f"YOLO detector classified person as '{yolo_label}' "
-                    f"(conf {yolo_drowning_score:.2f})"
+            yolo_smoothed = 0.0
+            if self.config.classify_risk:
+                ema_alpha = float(self.config.yolo_drowning_ema_alpha)
+                ema_alpha = min(1.0, max(0.05, ema_alpha))
+                previous_ema = self._yolo_drowning_ema.get(track_id, 0.0)
+                yolo_smoothed = (
+                    ema_alpha * max(0.0, yolo_drowning_score)
+                    + (1.0 - ema_alpha) * previous_ema
                 )
+                self._yolo_drowning_ema[track_id] = yolo_smoothed
+
                 alert_conf = float(self.config.yolo_drowning_alert_conf)
-                if (
-                    alert_conf > 0.0
-                    and yolo_drowning_score >= alert_conf
-                    and RISK_PRIORITY.get(clf.risk_level, 0)
-                    < RISK_PRIORITY["DROWNING"]
+                exit_conf = float(self.config.yolo_drowning_exit_conf)
+                if exit_conf <= 0.0 or exit_conf > alert_conf:
+                    exit_conf = alert_conf
+                scenario = (pre.scene_type or "surface").lower()
+                min_water = float(self.config.yolo_drowning_min_water_ratio)
+                water_ok = (
+                    scenario in ("underwater", "sonar")
+                    or in_water_ratio is None
+                    or float(in_water_ratio) >= min_water
+                )
+                confirmed = bool(info.get("confirmed", False))
+                active = track_id in self._yolo_drowning_active
+                if active and not (
+                    confirmed and water_ok and yolo_smoothed >= exit_conf
                 ):
-                    clf.risk_level = "DROWNING"
-                    clf.score = max(float(clf.score), yolo_drowning_score)
-                    clf.confidence = max(
-                        float(clf.confidence), yolo_drowning_score
+                    self._yolo_drowning_active.discard(track_id)
+                    self._yolo_drowning_hits[track_id] = 0
+                    active = False
+
+                if yolo_drowning_score > 0.0:
+                    clf.cues = dict(clf.cues)
+                    clf.cues["yolo_drowning"] = round(yolo_drowning_score, 3)
+                    clf.cues["yolo_drowning_smoothed"] = round(
+                        yolo_smoothed, 3
+                    )
+                    clf.reasons = list(clf.reasons)
+                    yolo_label = det.get("yolo_label") or "drowning"
+                    clf.reasons.append(
+                        f"YOLO detector classified person as '{yolo_label}' "
+                        f"(conf {yolo_drowning_score:.2f})"
                     )
 
-            # Upward level transition = event (used by the alert log).
-            previous = self._last_levels.get(track_id, "UNKNOWN")
-            risk_event = (
-                RISK_PRIORITY.get(clf.risk_level, 0)
-                > RISK_PRIORITY.get(previous, 0)
-            )
-            self._last_levels[track_id] = clf.risk_level
+                if swimming_override:
+                    # A confirmed swimmer must not be escalated or kept as
+                    # DROWNING by the per-frame YOLO class.  Keep the raw cue
+                    # logged for transparency, clear escalation state, and
+                    # withdraw any earlier false alarm on this track.
+                    self._yolo_drowning_active.discard(track_id)
+                    self._yolo_drowning_hits[track_id] = 0
+                    self._withdraw_track_risk_alerts(track_id)
+                    if yolo_drowning_score > 0.0:
+                        clf.cues = dict(clf.cues)
+                        clf.cues["swimming_track"] = 1.0
+                        clf.reasons = list(clf.reasons)
+                        clf.reasons.append(
+                            "YOLO drowning cue overridden: tracked person "
+                            f"changed location ({swim_evidence.reason})"
+                        )
+                else:
+                    above_conf = alert_conf > 0.0 and yolo_smoothed >= alert_conf
+                    if active and yolo_smoothed >= exit_conf:
+                        hits = self._yolo_drowning_hits.get(track_id, 1)
+                    elif above_conf and water_ok and confirmed:
+                        hits = self._yolo_drowning_hits.get(track_id, 0) + 1
+                    else:
+                        hits = 0
+                    self._yolo_drowning_hits[track_id] = hits
+
+                    risk_corroborated = True
+                    if scenario not in ("underwater", "sonar"):
+                        min_risk = float(
+                            self.config.yolo_drowning_min_risk_score
+                        )
+                        risk_corroborated = (
+                            clf.risk_level in ("DISTRESS", "DROWNING")
+                            or float(clf.score) >= min_risk
+                        )
+
+                    escalate = bool(
+                        active
+                        and confirmed
+                        and water_ok
+                        and yolo_smoothed >= exit_conf
+                    )
+                    if not escalate and (
+                        above_conf
+                        and water_ok
+                        and confirmed
+                        and hits >= max(
+                            1, int(self.config.yolo_drowning_confirm_hits)
+                        )
+                        and risk_corroborated
+                    ):
+                        self._yolo_drowning_active.add(track_id)
+                        escalate = True
+
+                    if (
+                        escalate
+                        and RISK_PRIORITY.get(clf.risk_level, 0)
+                        < RISK_PRIORITY["DROWNING"]
+                    ):
+                        clf.risk_level = "DROWNING"
+                        clf.score = max(float(clf.score), yolo_smoothed)
+                        clf.confidence = max(
+                            float(clf.confidence), yolo_smoothed
+                        )
+                    elif (
+                        not active
+                        and above_conf
+                        and water_ok
+                        and not risk_corroborated
+                        and yolo_drowning_score > 0.0
+                    ):
+                        clf.reasons.append(
+                            "YOLO drowning cue needs risk-model corroboration"
+                        )
+                    elif (
+                        not active
+                        and above_conf
+                        and not water_ok
+                        and yolo_drowning_score > 0.0
+                    ):
+                        clf.reasons.append(
+                            "YOLO drowning cue ignored: insufficient water context"
+                        )
 
             # Geofence (rip-current) check runs for every person track.
-            # Platform boxes (boats / surfboards) are passed so passengers
-            # are excluded from geofence alerts.
+            # Platform boxes (boats / ships / floating objects) are passed so
+            # passengers are excluded from geofence alerts AND drowning
+            # risk, even when the geofence itself is disabled.
             #
             # Pole profiles set crossing_confirm_hits=5 so a single-frame
             # flicker cannot create a crossing event. Shore profiles keep
@@ -1119,6 +2101,131 @@ class DetectionPipeline:
                 water_mask=water,
             )
 
+            # Anyone on a detected platform (boat / ship / surfboard) must not
+            # be shown as DROWNING or DISTRESS, regardless of YOLO/pose cues.
+            # Floating tubes are handled separately below with narrower gating.
+            platform_suppressed = False
+            if geofence_state.excluded:
+                self._yolo_drowning_active.discard(track_id)
+                self._yolo_drowning_hits[track_id] = 0
+            if geofence_state.excluded and clf.risk_level in (
+                "DROWNING", "DISTRESS"
+            ):
+                clf.reasons = list(clf.reasons)
+                clf.reasons.append(
+                    "Risk suppressed: "
+                    + (
+                        geofence_state.exclusion_reason
+                        or "person is on a floating object"
+                    )
+                )
+                clf.risk_level = "NORMAL"
+                clf.score = 0.0
+                platform_suppressed = True
+
+            # Optional tube/flotation suppression is intentionally narrower
+            # than platform suppression: persistent tube+person overlap plus
+            # confirmed calm/upright posture and no active distress cue.
+            tube_suppressed = False
+            if (
+                not platform_suppressed
+                and on_tube
+                and clf.risk_level in ("DROWNING", "DISTRESS")
+            ):
+                if _has_active_distress_cue(clf):
+                    clf.reasons = list(clf.reasons)
+                    clf.reasons.append(
+                        "Tube suppression skipped: active distress cue"
+                    )
+                elif not _is_calm_on_tube(clf):
+                    clf.reasons = list(clf.reasons)
+                    clf.reasons.append(
+                        "Tube suppression skipped: posture not confirmed calm"
+                    )
+                else:
+                    self._yolo_drowning_active.discard(track_id)
+                    self._yolo_drowning_hits[track_id] = 0
+                    clf.reasons = list(clf.reasons)
+                    clf.reasons.append(
+                        "Risk suppressed: calm posture on detected flotation "
+                        f"tube (overlap {tube_overlap:.2f})"
+                    )
+                    clf.risk_level = "NORMAL"
+                    clf.score = 0.0
+                    tube_suppressed = True
+
+            # Track-level swimmer decision (only after location change was
+            # actually observed).  A confirmed swimmer with no acute distress
+            # cue is reported as swimming/NORMAL even if the frame-by-frame
+            # risk model produced DROWNING or DISTRESS.
+            swim_suppressed = False
+            if swimming_override and not platform_suppressed and not tube_suppressed:
+                clf.cues = dict(clf.cues)
+                clf.cues["swimming_track"] = 1.0
+                if clf.risk_level in ("DROWNING", "DISTRESS"):
+                    self._yolo_drowning_active.discard(track_id)
+                    self._yolo_drowning_hits[track_id] = 0
+                    self._withdraw_track_risk_alerts(track_id)
+                    clf.reasons = list(clf.reasons)
+                    clf.reasons.append(
+                        "Risk overridden: tracked person changed location "
+                        f"({swim_evidence.reason})"
+                    )
+                    clf.risk_level = "NORMAL"
+                    clf.score = 0.0
+                    swim_suppressed = True
+
+            # Observe-then-decide: while the track has not yet shown a
+            # location change and the observation window is still running,
+            # keep the model's DROWNING/DISTRESS judgement but defer the
+            # alert.  Once movement is seen it becomes a swimmer (above);
+            # if the window finishes without movement the alert fires.
+            alert_pending = bool(
+                self.config.classify_risk
+                and self.config.swimming_track_override
+                and clf.risk_level in ("DROWNING", "DISTRESS")
+                and swim_evidence.movement_verdict == "observing"
+                and not platform_suppressed
+                and not tube_suppressed
+            )
+            if alert_pending:
+                clf.reasons = list(clf.reasons)
+                clf.reasons.append(
+                    "Alert deferred: observing tracked person for location "
+                    "change (moved -> swimmer, stayed -> drowning)"
+                )
+
+            # Count consecutive confirmed alert-worthy observations. A risk
+            # alert (and its snapshot) needs `alert_confirm_hits` of them, so
+            # a one-frame spike never alerts. Only advance the level
+            # transition once that evidence requirement is met and the
+            # observation decision is no longer pending.
+            alert_level = clf.risk_level in ("DROWNING", "DISTRESS")
+            if info.get("confirmed", False) and alert_level:
+                alert_hits = self._alert_hits.get(track_id, 0) + 1
+            else:
+                alert_hits = 0
+            self._alert_hits[track_id] = alert_hits
+            required_alert_hits = max(1, int(self.config.alert_confirm_hits))
+            alert_ready = (
+                bool(info.get("confirmed", False))
+                and not alert_pending
+                and (not alert_level or alert_hits >= required_alert_hits)
+            )
+
+            # Upward level transition = event (used by the alert log).
+            # Only confirmed observations advance the transition state; a
+            # track that first reaches DROWNING while unconfirmed must still
+            # register an event on its first confirmed observation.
+            previous = self._last_levels.get(track_id, "UNKNOWN")
+            risk_event = (
+                not alert_pending
+                and RISK_PRIORITY.get(clf.risk_level, 0)
+                > RISK_PRIORITY.get(previous, 0)
+            )
+            if alert_ready:
+                self._last_levels[track_id] = clf.risk_level
+
             # A pole camera's only event is a geofence crossing. A shore
             # camera also emits risk-level transitions (DISTRESS/DROWNING).
             event = (
@@ -1126,6 +2233,20 @@ class DetectionPipeline:
                 if self.config.camera_role == "pole"
                 else bool(risk_event)
             )
+
+            raw_yolo_label = str(det.get("yolo_label") or "").strip()
+            if swimming_override:
+                activity_label = "swimming"
+            elif clf.risk_level == "DROWNING":
+                activity_label = "drowning"
+            elif clf.risk_level == "DISTRESS":
+                activity_label = "distress"
+            elif "swim" in raw_yolo_label.lower():
+                activity_label = "swimming"
+            elif _is_drowning_label(raw_yolo_label):
+                activity_label = "drowning"
+            else:
+                activity_label = ""
 
             entry = {
                 "track_id": track_id,
@@ -1164,9 +2285,21 @@ class DetectionPipeline:
                     "fused_sources", det.get("source", "dfine")
                 ),
                 "yolo_label": det.get("yolo_label", ""),
+                "yolo_label_raw": raw_yolo_label,
+                "activity_label": activity_label,
+                "swimming_track": bool(swim_evidence.swimming),
+                "swimming_override": bool(swimming_override),
+                "swimming_suppressed": bool(swim_suppressed),
+                "swimming_evidence": swim_evidence.as_dict(),
+                "location_moved": bool(swim_evidence.location_moved),
+                "movement_verdict": swim_evidence.movement_verdict,
+                "alert_pending": bool(alert_pending),
+                "alert_deferred": bool(alert_pending),
                 "yolo_drowning_score": round(
                     float(det.get("drowning_score", 0.0) or 0.0), 3
                 ),
+                "yolo_drowning_smoothed": round(yolo_smoothed, 3),
+                "alert_hits": alert_hits,
                 "behavior_label": clf.behavior_label,
                 "temporal_score": (
                     round(clf.temporal_score, 3)
@@ -1179,6 +2312,14 @@ class DetectionPipeline:
                 "geofence_zone": geofence_state.zone,
                 "geofence_reason": geofence_state.reason,
                 "on_platform": bool(geofence_state.excluded),
+                "platform_suppressed": bool(platform_suppressed),
+                "platform_reason": (
+                    geofence_state.exclusion_reason
+                    if geofence_state.excluded else None
+                ),
+                "on_tube": bool(on_tube),
+                "tube_overlap": round(float(tube_overlap), 3),
+                "tube_suppressed": bool(tube_suppressed),
                 "timestamp": round(timestamp, 3),
                 "frame_index": frame_index,
             }
@@ -1206,12 +2347,22 @@ class DetectionPipeline:
         if not self._classifier.pose.available:
             return set()
 
+        # Match the size floor used by PoseAnalyzer.  With crop
+        # super-resolution enabled, PoseAnalyzer accepts smaller distant
+        # people (down to the SR min_box); keep target selection in sync so
+        # those boxes are not rejected before they reach the SR/pose step.
+        min_h, min_w = 44.0, 18.0
+        sr = getattr(self._classifier, "superres", None)
+        if sr is not None and getattr(sr, "available", False):
+            min_h = max(16.0, float(getattr(sr, "min_box", 24.0)))
+            min_w = max(10.0, min_h * 0.5)
+
         candidates = []
         for idx, det in enumerate(detections):
             box = det["box"]
             h = box[3] - box[1]
             w = box[2] - box[0]
-            if h < 44 or w < 18:
+            if h < min_h or w < min_w:
                 continue
             if det.get("source") == "sonar":
                 continue
@@ -1238,6 +2389,18 @@ class DetectionPipeline:
     # ALERTS
     # --------------------------------------------------
 
+    def _withdraw_track_risk_alerts(self, track_id: int):
+        """Remove already-recorded risk alerts for a track confirmed swimmer."""
+        track_id = int(track_id)
+        with self._alert_lock:
+            self.alerts[:] = [
+                alert for alert in self.alerts
+                if not (
+                    int(alert.get("track_id", -1)) == track_id
+                    and alert.get("alert_type", "RISK") == "RISK"
+                )
+            ]
+
     def _maybe_record_alert(self, entry: dict, timestamp: float):
         """Record risk and geofence alerts independently.
 
@@ -1245,6 +2408,10 @@ class DetectionPipeline:
         events matter, so neither alert type should suppress the other.
         """
         if not entry["confirmed"]:
+            return
+        if entry.get("alert_pending"):
+            # Observe-then-decide: keep the DROWNING/DISTRESS judgement but
+            # wait for the track-level location verdict before alerting.
             return
 
         track_id = entry["track_id"]
@@ -1261,8 +2428,14 @@ class DetectionPipeline:
 
         # Drowning / distress use the existing event + cooldown rule.
         # Pole profiles disable this: they only emit geofence crossings.
-        if self.config.drowning_alerts and entry["risk_level"] in (
-            "DROWNING", "DISTRESS"
+        # The alert requires enough consecutive confirmed alert-worthy
+        # observations (see process_frame) so single-frame spikes stay quiet.
+        required_alert_hits = max(1, int(self.config.alert_confirm_hits))
+        alert_hits = int(entry.get("alert_hits", required_alert_hits))
+        if (
+            self.config.drowning_alerts
+            and entry["risk_level"] in ("DROWNING", "DISTRESS")
+            and alert_hits >= required_alert_hits
         ):
             kind = entry["risk_level"]
             key = (track_id, kind)
@@ -1556,25 +2729,121 @@ class DetectionPipeline:
                 merged.append(box)
         return merged
 
+    def _standalone_yolo_persons(
+        self,
+        yolo_persons: List[dict],
+        frame_height: int,
+    ) -> List[dict]:
+        """Normalise standalone YOLO person/drowning detections.
+
+        Both ``drowning`` and ``swimming`` (or COCO ``person``) boxes are
+        mapped to canonical person tracks; ``drowning`` keeps its direct
+        ``drowning_score``. Confidence is left as emitted by the checkpoint
+        (no ensemble x0.8 down-weighting) and filtered with the configured
+        fixed/adaptive person threshold.
+        """
+        canonical_id = self._canonical_person_class_id()
+        items: List[dict] = []
+        for yd in yolo_persons:
+            item = dict(yd)
+            item["class_id"] = canonical_id
+            item["source"] = yd.get("source", "yolo")
+            item["fused_sources"] = "yolo"
+            item["yolo_label"] = yd.get("yolo_label", "")
+            item["drowning_score"] = float(
+                yd.get("drowning_score", 0.0) or 0.0
+            )
+            items.append(item)
+        return self._filter_persons(items, frame_height)
+
     def _detect_all(
         self,
         frame_bgr: np.ndarray,
         confidence_threshold: float,
         scene_type: str = "surface",
+        yolo_frame: Optional[np.ndarray] = None,
     ) -> Tuple[List[dict], List[dict], List[dict]]:
-        """Run D-FINE + YOLO ensemble and return ``(persons, platforms, others)``."""
-        if not (self.config.use_yolo and self._yolo_model is not None):
+        """Run the configured detector(s) and return ``(persons, platforms, others)``.
+
+        ``frame_bgr`` is the D-FINE input (preprocessed frame). ``yolo_frame``
+        optionally supplies the raw frame for YOLO-only / hybrid platform
+        modes; legacy ensemble and D-FINE-only keep using ``frame_bgr``.
+        """
+        use_yolo = bool(self.config.use_yolo and self._yolo_model is not None)
+        use_dfine = bool(
+            self.config.use_dfine and self._backend in ("hf", "onnx")
+        )
+        y_frame = frame_bgr if yolo_frame is None else yolo_frame
+
+        def _with_platform_context(others: List[Sequence[float]], platforms: List[Sequence[float]]):
+            merged_others = list(others)
+            if self._classifier.drowning_package is not None:
+                for box in platforms:
+                    if not any(
+                        calculate_iou(box, existing) >= NMS_THRESHOLD
+                        for existing in merged_others
+                    ):
+                        merged_others.append(box)
+            return merged_others
+
+        # YOLO-only mode.
+        if use_yolo and not use_dfine:
+            yolo_persons, yolo_platforms = self._detect_yolo(
+                y_frame, confidence_threshold
+            )
+            persons = self._standalone_yolo_persons(
+                yolo_persons, y_frame.shape[0]
+            )
+            platforms = self._merge_platform_boxes(
+                [], yolo_platforms, confidence_threshold
+            )
+            return persons, platforms, _with_platform_context([], platforms)
+
+        # D-FINE-only mode (legacy / optional).
+        if use_dfine and not use_yolo:
             persons, platforms, others = self._run_dfine(
                 frame_bgr, confidence_threshold
             )
             persons = self._filter_persons(persons, frame_bgr.shape[0])
             return persons, platforms, others
 
+        if not use_yolo and not use_dfine:
+            return [], [], []
+
+        # Hybrid default: YOLO supplies person/drowning boxes; D-FINE runs in
+        # platform-only mode for boats / ships / floating tubes. D-FINE person
+        # detections are intentionally ignored.
+        if self.config.dfine_platform_only:
+            platform_threshold = max(
+                float(confidence_threshold),
+                float(self.config.dfine_platform_conf),
+            )
+            yolo_future = self._detect_pool.submit(
+                self._detect_yolo, y_frame, confidence_threshold
+            )
+            dfine_future = self._detect_pool.submit(
+                self._run_dfine, frame_bgr, platform_threshold
+            )
+            yolo_persons, yolo_platforms = yolo_future.result()
+            _, dfine_platforms, dfine_others = dfine_future.result()
+            persons = self._standalone_yolo_persons(
+                yolo_persons, y_frame.shape[0]
+            )
+            platforms = self._merge_platform_boxes(
+                dfine_platforms, yolo_platforms, platform_threshold
+            )
+            return (
+                persons,
+                platforms,
+                _with_platform_context(dfine_others, platforms),
+            )
+
+        # Legacy D-FINE + YOLO person ensemble.
         dfine_future = self._detect_pool.submit(
             self._run_dfine, frame_bgr, confidence_threshold
         )
         yolo_future = self._detect_pool.submit(
-            self._detect_yolo, frame_bgr, confidence_threshold
+            self._detect_yolo, y_frame, confidence_threshold
         )
         dfine_persons, dfine_platforms, dfine_others = dfine_future.result()
         yolo_persons, yolo_platforms = yolo_future.result()
@@ -1585,17 +2854,11 @@ class DetectionPipeline:
         platforms = self._merge_platform_boxes(
             dfine_platforms, yolo_platforms, confidence_threshold
         )
-        # Platform boxes double as near-object context for the temporal
-        # drowning package when it is active.
-        others = list(dfine_others)
-        if self._classifier.drowning_package is not None:
-            for box in platforms:
-                if not any(
-                    calculate_iou(box, existing) >= NMS_THRESHOLD
-                    for existing in others
-                ):
-                    others.append(box)
-        return persons, platforms, others
+        return (
+            persons,
+            platforms,
+            _with_platform_context(dfine_others, platforms),
+        )
 
     def _apply_distance_threshold(
         self, persons: List[dict], frame_height: int
@@ -1619,7 +2882,9 @@ class DetectionPipeline:
 
     def _active_keep_classes(self) -> Tuple[set, set, set]:
         platform_classes = set()
-        if self._geofence.active and self._geofence.exclude_platforms:
+        # Platform boxes are needed for passenger risk suppression even when
+        # the geofence itself is disabled (e.g. shore cameras).
+        if self._geofence.exclude_platforms:
             platform_classes = set(self._platform_class_ids)
         other_classes = (
             set(self._other_class_ids)
@@ -1897,9 +3162,23 @@ class DetectionPipeline:
 
     def _prune_state(self):
         active = set(self._tracker.tracks.keys())
-        for tid in list(self._last_levels.keys()):
+        self._swim_confirmer.retain_tracks(active)
+        tracked_ids = (
+            set(self._last_levels.keys())
+            | set(self._yolo_drowning_hits.keys())
+            | set(self._yolo_drowning_ema.keys())
+            | self._yolo_drowning_active
+            | set(self._alert_hits.keys())
+            | set(self._tube_person_hits.keys())
+        )
+        for tid in list(tracked_ids):
             if tid not in active:
                 self._last_levels.pop(tid, None)
+                self._yolo_drowning_hits.pop(tid, None)
+                self._yolo_drowning_ema.pop(tid, None)
+                self._yolo_drowning_active.discard(tid)
+                self._alert_hits.pop(tid, None)
+                self._tube_person_hits.pop(tid, None)
                 self._classifier.forget_track(tid)
                 self._geofence.forget_track(tid)
         for key in list(self._last_alert_time.keys()):
@@ -2071,6 +3350,21 @@ class DetectionPipeline:
             label = f"{prefix} {risk} #{tid}".strip()
             # Attach the continuous drowning probability (RiskEngine score) directly to each person.
             label += f" Drown: {score:.1%}"
+            # Show the YOLO detector class too (drowning / swimming) so it is
+            # clear which detector supplied the person box; risk_level above
+            # is the temporal risk judgement, not the detector class.
+            yolo_label = str(entry.get("yolo_label") or "").strip()
+            if entry.get("swimming_override"):
+                label += " | SWIM:track"
+            elif entry.get("alert_pending"):
+                label += " | OBSERVING"
+            if yolo_label:
+                yolo_conf = float(entry.get("detection_confidence") or 0.0)
+                label += f" | YOLO:{yolo_label} {yolo_conf:.0%}"
+            if entry.get("tube_suppressed"):
+                label += " | TUBE:calm"
+            elif entry.get("on_tube"):
+                label += " | TUBE"
 
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.53, 2)
             lx = min(x1, max(0, w_img - tw - 6))
@@ -2165,11 +3459,19 @@ class DetectionPipeline:
 
     def reset(self):
         self._tracker.reset()
+        self._swim_confirmer.reset()
         self._classifier.reset()
         self._water.reset()
         self._sonar.reset()
         self._geofence.reset()
         self._last_levels.clear()
+        self._yolo_drowning_hits.clear()
+        self._yolo_drowning_ema.clear()
+        self._yolo_drowning_active.clear()
+        self._alert_hits.clear()
+        self._platform_history.clear()
+        self._tube_history.clear()
+        self._tube_person_hits.clear()
         self._last_alert_time.clear()
         self._prev_motion_gray = None
         self._prev_motion_time = None

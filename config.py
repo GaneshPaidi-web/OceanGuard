@@ -13,8 +13,25 @@ Resolution order (later wins):
    ``CLASSIFY_RISK``, ``DROWNING_ALERTS``, ``CROSSING_CONFIRM_HITS``,
    ``POSE_MODEL``, ``SAMPLE_FPS``, ``BATCH_SIZE``, ``ENABLE_TTA``,
    ``YOLO_MODEL``, ``YOLO_CONF``, ``YOLO_IMGSZ``, ``YOLO_DEVICE``,
-   ``YOLO_DROWNING_ALERT_CONF``, ``STREAM_SOURCE``, ``MAX_UPLOAD_MB``,
-   ``HOST``, ``PORT``).
+   ``YOLO_DROWNING_ALERT_CONF``, ``YOLO_DROWNING_CONFIRM_HITS``,
+   ``YOLO_DROWNING_MIN_RISK_SCORE``, ``YOLO_DROWNING_MIN_WATER_RATIO``,
+   ``YOLO_DROWNING_EMA_ALPHA``, ``YOLO_DROWNING_EXIT_CONF``,
+   ``SWIMMING_TRACK_OVERRIDE``, ``SWIMMING_MOVE_MIN_BODY_LENGTHS``,
+   ``SWIMMING_MOVE_MIN_OBSERVATIONS``, ``SWIMMING_OBSERVE_SECONDS``,
+   ``SWIMMING_OBSERVE_MIN_OBSERVATIONS``,
+   ``SWIMMING_FORWARD_MIN_OBSERVATIONS``,
+   ``SWIMMING_FORWARD_MIN_NET_BODY_LENGTHS``,
+   ``SWIMMING_HORIZONTAL_MAX_ANGLE_DEG``,
+   ``SWIMMING_HORIZONTAL_ASPECT_RATIO``, ``TRACKER``,
+   ``BYTETRACK_HIGH_THRESH``, ``BYTETRACK_LOW_THRESH``,
+   ``BYTETRACK_NEW_TRACK_THRESH``, ``BYTETRACK_MATCH_THRESH``,
+   ``BYTETRACK_TRACK_BUFFER``, ``BYTETRACK_FUSE_SCORE``,
+   ``TUBE_MODEL_PATH``, ``TUBE_CONF``, ``TUBE_IMGSZ``, ``TUBE_DEVICE``,
+   ``TUBE_CONFIRM_HITS``, ``TUBE_OVERLAP_HITS``, ``TUBE_MIN_OVERLAP``,
+   ``ALERT_CONFIRM_HITS``, ``DROWNING_PACKAGE_WEIGHT``,
+   ``USE_YOLO``, ``USE_DFINE``,
+   ``DFINE_PLATFORM_ONLY``, ``DFINE_PLATFORM_CONF``, ``STREAM_SOURCE``,
+   ``MAX_UPLOAD_MB``, ``HOST``, ``PORT``).
 
 Relative paths are resolved against the project root, so the app works no
 matter which directory it is started from.
@@ -44,18 +61,23 @@ CAMERA_ROLE_LABELS: Dict[str, str] = {
 
 DEFAULTS: Dict[str, Any] = {
     "detector": {
+        # Stock COCO D-FINE ONNX platform detector (COCO boat / surfboard).
+        # With ``dfine_platform_only`` enabled it only supplies platform
+        # boxes; YOLO supplies person/drowning boxes. The optional
+        # dfine_swimmer checkpoint has buoy/life_saving_appliances classes
+        # but measured at conf 0.20 it emits 44-257 false platform boxes per
+        # frame, so it is not the default.
         "onnx": "models/dfine_s_coco.onnx",
-        # Detector confidence for all scenes. The COCO model is well
-        # calibrated; raise toward 0.55 to cut false persons, lower toward
-        # 0.35 to recover recall. The fine-tuned dfine_swimmer model scores
-        # much lower, so use ~0.25 when DFINE_ONNX points at it.
-        "conf": 0.45,
+        # Detector confidence for all scenes. Raise toward 0.55 to cut false
+        # persons, lower toward 0.35 to recover recall. In the default hybrid
+        # mode YOLO persons are filtered by the distance-adaptive values below.
+        "conf": 0.15,
         # Distance-adaptive confidence. When enabled, far/small person boxes
         # use ``conf_far`` and near/large boxes use ``conf``. The shipped
         # configs/pipeline.yaml enables this; the code default stays off so
         # direct PipelineConfig() users keep the old fixed-threshold behavior.
         "distance_adaptive": False,
-        "conf_far": 0.30,
+        "conf_far": 0.10,
         "far_box_ratio": 0.12,
         "near_box_ratio": 0.28,
         # Camera profile. ``shore`` = full drowning pipeline; ``pole`` =
@@ -68,17 +90,68 @@ DEFAULTS: Dict[str, Any] = {
         "pose": "models/pose_landmarker_lite.task",
         "batch_size": 8,
         "tta": False,
-        # Required D-FINE + YOLO ensemble. Ultralytics YOLO runs alongside
-        # D-FINE on every frame; person boxes are fused by agreement
-        # probability and boat/ship/platform boxes are unioned for geofence
-        # exclusion. ``yolo_model`` accepts any Ultralytics checkpoint; custom
-        # classes like ``drowning`` / ``swimming`` / ``ship`` are mapped by
-        # name (stock COCO yolo11s.pt has no drowning class).
-        "yolo_model": "yolo11s.pt",
-        "yolo_conf": 0.05,
+        # Detector routing. YOLO (fine-tuned best.pt) detects persons and
+        # drowning/swimming; D-FINE runs alongside it in platform-only mode
+        # to detect boats/ships/floating objects. Set dfine_platform_only:
+        # false to restore the legacy D-FINE + YOLO person ensemble.
+        "use_dfine": True,
+        "use_yolo": True,
+        "dfine_platform_only": True,
+        "dfine_platform_conf": 0.40,
+        "platform_box_confirm_hits": 2,
+        "yolo_model": "best.pt",
+        "yolo_conf": 0.02,
         "yolo_imgsz": 640,
         "yolo_device": None,  # None = auto (CUDA if available, else CPU)
-        "yolo_drowning_alert_conf": 0.60,
+        "yolo_drowning_alert_conf": 0.30,
+        "yolo_drowning_confirm_hits": 2,
+        "yolo_drowning_min_risk_score": 0.20,
+        "yolo_drowning_min_water_ratio": 0.20,
+        "yolo_drowning_ema_alpha": 0.50,
+        "yolo_drowning_exit_conf": 0.20,
+        # Track-level observe-then-decide confirmation. While a suspicious
+        # track is being observed the model keeps its DROWNING/DISTRESS
+        # judgement but alerts are deferred. If the tracked person moves to
+        # another location (camera-compensated) by at least
+        # swimming_move_min_body_lengths body lengths they are confirmed as a
+        # swimmer; if the observation window ends with no location change the
+        # deferred drowning/distress alert fires. Acute distress cues still win.
+        "swimming_track_override": True,
+        "swimming_move_min_body_lengths": 1.0,
+        "swimming_move_min_observations": 2,
+        "swimming_observe_seconds": 1.5,
+        "swimming_observe_min_observations": 3,
+        "swimming_forward_window_seconds": 6.0,
+        "swimming_forward_min_observations": 4,
+        "swimming_forward_min_net_body_lengths": 0.75,
+        "swimming_forward_min_straightness": 0.50,
+        "swimming_horizontal_max_angle_deg": 40.0,
+        "swimming_horizontal_min_pose_observations": 3,
+        "swimming_horizontal_aspect_ratio": 1.35,
+        "swimming_horizontal_min_motion_body_lengths": 0.50,
+        # Person tracker backend and adapted ByteTrack thresholds.  ByteTrack
+        # keeps one ID for the same person across frames/motion; the adapted
+        # values cover low-confidence detections at 2 FPS (stock 0.25 high
+        # threshold dropped most of them).  Set tracker: custom to restore
+        # the legacy IoU + distance PersonTracker.
+        "tracker": "bytetrack",
+        "bytetrack_high_thresh": 0.10,
+        "bytetrack_low_thresh": 0.05,
+        "bytetrack_new_track_thresh": 0.10,
+        "bytetrack_match_thresh": 0.8,
+        "bytetrack_track_buffer": 3,
+        "bytetrack_fuse_score": False,
+        # Optional separate tube/flotation detector (empty path disables it).
+        # A confirmed tube box must overlap a person for tube_overlap_hits
+        # consecutive confirmed observations before calm-posture suppression
+        # is allowed; active distress/face-down cues always preserve alerts.
+        "tube_model_path": "",
+        "tube_conf": 0.25,
+        "tube_imgsz": 640,
+        "tube_device": None,
+        "tube_confirm_hits": 2,
+        "tube_overlap_hits": 2,
+        "tube_min_overlap": 0.20,
         "overlap": 0.18,
         "tile_w": None,
         "tile_h": None,
@@ -90,7 +163,10 @@ DEFAULTS: Dict[str, Any] = {
         "drowning_package": "models/drowningpackage",
         "use_drowning_package": True,
         "drowning_package_mode": "fused",
-        "drowning_package_weight": 0.70,
+        # Temporal-model cue must be corroborated by motion/pose cues.
+        "drowning_package_weight": 0.35,
+        # Consecutive confirmed DISTRESS/DROWNING observations before alert.
+        "alert_confirm_hits": 2,
         # Optional appearance classifier (cropped-person CNN). Disabled by
         # default; enable after training tools/train_behavior_classifier.py.
         "behavior_onnx": "models/behavior_clf.onnx",
@@ -126,6 +202,9 @@ DEFAULTS: Dict[str, Any] = {
     "geofence": {
         "enabled": None,  # None = use the value in configs/geofence.json
         "config_file": "configs/geofence.json",
+        # Person must overlap a platform for this many frames before being
+        # suppressed; shipped configs use 2.
+        "platform_confirm_hits": 2,
     },
     "server": {
         "host": "127.0.0.1",
@@ -234,11 +313,37 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     detector["drowning_package_mode"] = os.environ.get(
         "DROWNING_PACKAGE_MODE", detector.get("drowning_package_mode", "fused")
     )
+    if "DROWNING_PACKAGE_WEIGHT" in os.environ:
+        detector["drowning_package_weight"] = float(
+            os.environ["DROWNING_PACKAGE_WEIGHT"]
+        )
+    if "ALERT_CONFIRM_HITS" in os.environ:
+        detector["alert_confirm_hits"] = int(
+            os.environ["ALERT_CONFIRM_HITS"]
+        )
     if "BATCH_SIZE" in os.environ:
         detector["batch_size"] = int(os.environ["BATCH_SIZE"])
     detector["tta"] = _env_bool("ENABLE_TTA", bool(detector.get("tta")))
+    detector["use_yolo"] = _env_bool(
+        "USE_YOLO", bool(detector.get("use_yolo", True))
+    )
+    detector["use_dfine"] = _env_bool(
+        "USE_DFINE", bool(detector.get("use_dfine", True))
+    )
+    detector["dfine_platform_only"] = _env_bool(
+        "DFINE_PLATFORM_ONLY",
+        bool(detector.get("dfine_platform_only", True)),
+    )
+    if "DFINE_PLATFORM_CONF" in os.environ:
+        detector["dfine_platform_conf"] = float(
+            os.environ["DFINE_PLATFORM_CONF"]
+        )
+    if "PLATFORM_BOX_CONFIRM_HITS" in os.environ:
+        detector["platform_box_confirm_hits"] = int(
+            os.environ["PLATFORM_BOX_CONFIRM_HITS"]
+        )
     detector["yolo_model"] = os.environ.get(
-        "YOLO_MODEL", detector.get("yolo_model", "yolo11s.pt")
+        "YOLO_MODEL", detector.get("yolo_model", "best.pt")
     )
     if "YOLO_CONF" in os.environ:
         detector["yolo_conf"] = float(os.environ["YOLO_CONF"])
@@ -249,6 +354,115 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     if "YOLO_DROWNING_ALERT_CONF" in os.environ:
         detector["yolo_drowning_alert_conf"] = float(
             os.environ["YOLO_DROWNING_ALERT_CONF"]
+        )
+    if "YOLO_DROWNING_CONFIRM_HITS" in os.environ:
+        detector["yolo_drowning_confirm_hits"] = int(
+            os.environ["YOLO_DROWNING_CONFIRM_HITS"]
+        )
+    if "YOLO_DROWNING_MIN_RISK_SCORE" in os.environ:
+        detector["yolo_drowning_min_risk_score"] = float(
+            os.environ["YOLO_DROWNING_MIN_RISK_SCORE"]
+        )
+    if "YOLO_DROWNING_MIN_WATER_RATIO" in os.environ:
+        detector["yolo_drowning_min_water_ratio"] = float(
+            os.environ["YOLO_DROWNING_MIN_WATER_RATIO"]
+        )
+    if "YOLO_DROWNING_EMA_ALPHA" in os.environ:
+        detector["yolo_drowning_ema_alpha"] = float(
+            os.environ["YOLO_DROWNING_EMA_ALPHA"]
+        )
+    if "YOLO_DROWNING_EXIT_CONF" in os.environ:
+        detector["yolo_drowning_exit_conf"] = float(
+            os.environ["YOLO_DROWNING_EXIT_CONF"]
+        )
+    detector["swimming_track_override"] = _env_bool(
+        "SWIMMING_TRACK_OVERRIDE",
+        bool(detector.get("swimming_track_override", True)),
+    )
+    if "SWIMMING_MOVE_MIN_BODY_LENGTHS" in os.environ:
+        detector["swimming_move_min_body_lengths"] = float(
+            os.environ["SWIMMING_MOVE_MIN_BODY_LENGTHS"]
+        )
+    if "SWIMMING_MOVE_MIN_OBSERVATIONS" in os.environ:
+        detector["swimming_move_min_observations"] = int(
+            os.environ["SWIMMING_MOVE_MIN_OBSERVATIONS"]
+        )
+    if "SWIMMING_OBSERVE_SECONDS" in os.environ:
+        detector["swimming_observe_seconds"] = float(
+            os.environ["SWIMMING_OBSERVE_SECONDS"]
+        )
+    if "SWIMMING_OBSERVE_MIN_OBSERVATIONS" in os.environ:
+        detector["swimming_observe_min_observations"] = int(
+            os.environ["SWIMMING_OBSERVE_MIN_OBSERVATIONS"]
+        )
+    if "SWIMMING_FORWARD_MIN_OBSERVATIONS" in os.environ:
+        detector["swimming_forward_min_observations"] = int(
+            os.environ["SWIMMING_FORWARD_MIN_OBSERVATIONS"]
+        )
+    if "SWIMMING_FORWARD_MIN_NET_BODY_LENGTHS" in os.environ:
+        detector["swimming_forward_min_net_body_lengths"] = float(
+            os.environ["SWIMMING_FORWARD_MIN_NET_BODY_LENGTHS"]
+        )
+    if "SWIMMING_HORIZONTAL_MAX_ANGLE_DEG" in os.environ:
+        detector["swimming_horizontal_max_angle_deg"] = float(
+            os.environ["SWIMMING_HORIZONTAL_MAX_ANGLE_DEG"]
+        )
+    if "SWIMMING_HORIZONTAL_ASPECT_RATIO" in os.environ:
+        detector["swimming_horizontal_aspect_ratio"] = float(
+            os.environ["SWIMMING_HORIZONTAL_ASPECT_RATIO"]
+        )
+    detector["tracker"] = str(
+        os.environ.get("TRACKER", detector.get("tracker", "bytetrack"))
+    ).lower()
+    if "BYTETRACK_HIGH_THRESH" in os.environ:
+        detector["bytetrack_high_thresh"] = float(
+            os.environ["BYTETRACK_HIGH_THRESH"]
+        )
+    if "BYTETRACK_LOW_THRESH" in os.environ:
+        detector["bytetrack_low_thresh"] = float(
+            os.environ["BYTETRACK_LOW_THRESH"]
+        )
+    if "BYTETRACK_NEW_TRACK_THRESH" in os.environ:
+        detector["bytetrack_new_track_thresh"] = float(
+            os.environ["BYTETRACK_NEW_TRACK_THRESH"]
+        )
+    if "BYTETRACK_MATCH_THRESH" in os.environ:
+        detector["bytetrack_match_thresh"] = float(
+            os.environ["BYTETRACK_MATCH_THRESH"]
+        )
+    if "BYTETRACK_TRACK_BUFFER" in os.environ:
+        detector["bytetrack_track_buffer"] = int(
+            os.environ["BYTETRACK_TRACK_BUFFER"]
+        )
+    detector["bytetrack_fuse_score"] = _env_bool(
+        "BYTETRACK_FUSE_SCORE", bool(detector.get("bytetrack_fuse_score", False))
+    )
+    tube_model_path = (
+        detector.get("tube_model_path")
+        or detector.get("tube_model")
+        or ""
+    )
+    detector["tube_model_path"] = os.environ.get(
+        "TUBE_MODEL_PATH",
+        os.environ.get("TUBE_MODEL", tube_model_path),
+    )
+    if "TUBE_CONF" in os.environ:
+        detector["tube_conf"] = float(os.environ["TUBE_CONF"])
+    if "TUBE_IMGSZ" in os.environ:
+        detector["tube_imgsz"] = int(os.environ["TUBE_IMGSZ"])
+    if "TUBE_DEVICE" in os.environ:
+        detector["tube_device"] = os.environ["TUBE_DEVICE"] or None
+    if "TUBE_CONFIRM_HITS" in os.environ:
+        detector["tube_confirm_hits"] = int(
+            os.environ["TUBE_CONFIRM_HITS"]
+        )
+    if "TUBE_OVERLAP_HITS" in os.environ:
+        detector["tube_overlap_hits"] = int(
+            os.environ["TUBE_OVERLAP_HITS"]
+        )
+    if "TUBE_MIN_OVERLAP" in os.environ:
+        detector["tube_min_overlap"] = float(
+            os.environ["TUBE_MIN_OVERLAP"]
         )
     detector["superres"] = _env_bool(
         "SUPERRES", bool(detector.get("superres", False))
@@ -322,9 +536,31 @@ def pipeline_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
         "overlap": detector.get("overlap", defaults.overlap),
         "batch_size": int(detector.get("batch_size", defaults.batch_size)),
         "tta": _as_bool(detector.get("tta", defaults.tta)),
-        "yolo_model_path": detector.get(
-            "yolo_model", defaults.yolo_model_path
+        "use_dfine": _as_bool(
+            detector.get("use_dfine", defaults.use_dfine)
         ),
+        "use_yolo": _as_bool(
+            detector.get("use_yolo", defaults.use_yolo)
+        ),
+        "dfine_platform_only": _as_bool(
+            detector.get(
+                "dfine_platform_only", defaults.dfine_platform_only
+            )
+        ),
+        "dfine_platform_conf": float(
+            detector.get(
+                "dfine_platform_conf", defaults.dfine_platform_conf
+            )
+        ),
+        "platform_box_confirm_hits": int(
+            detector.get(
+                "platform_box_confirm_hits",
+                defaults.platform_box_confirm_hits,
+            )
+        ),
+        "yolo_model_path": str(detector.get(
+            "yolo_model", defaults.yolo_model_path
+        )),
         "yolo_conf": float(detector.get("yolo_conf", defaults.yolo_conf)),
         "yolo_imgsz": int(detector.get("yolo_imgsz", defaults.yolo_imgsz)),
         "yolo_device": detector.get("yolo_device", defaults.yolo_device) or None,
@@ -332,6 +568,167 @@ def pipeline_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
             detector.get(
                 "yolo_drowning_alert_conf", defaults.yolo_drowning_alert_conf
             )
+        ),
+        "yolo_drowning_confirm_hits": int(
+            detector.get(
+                "yolo_drowning_confirm_hits",
+                defaults.yolo_drowning_confirm_hits,
+            )
+        ),
+        "yolo_drowning_min_risk_score": float(
+            detector.get(
+                "yolo_drowning_min_risk_score",
+                defaults.yolo_drowning_min_risk_score,
+            )
+        ),
+        "yolo_drowning_min_water_ratio": float(
+            detector.get(
+                "yolo_drowning_min_water_ratio",
+                defaults.yolo_drowning_min_water_ratio,
+            )
+        ),
+        "yolo_drowning_ema_alpha": float(
+            detector.get(
+                "yolo_drowning_ema_alpha",
+                defaults.yolo_drowning_ema_alpha,
+            )
+        ),
+        "yolo_drowning_exit_conf": float(
+            detector.get(
+                "yolo_drowning_exit_conf",
+                defaults.yolo_drowning_exit_conf,
+            )
+        ),
+        "swimming_track_override": _as_bool(
+            detector.get(
+                "swimming_track_override",
+                defaults.swimming_track_override,
+            )
+        ),
+        "swimming_move_min_body_lengths": float(
+            detector.get(
+                "swimming_move_min_body_lengths",
+                defaults.swimming_move_min_body_lengths,
+            )
+        ),
+        "swimming_move_min_observations": int(
+            detector.get(
+                "swimming_move_min_observations",
+                defaults.swimming_move_min_observations,
+            )
+        ),
+        "swimming_observe_seconds": float(
+            detector.get(
+                "swimming_observe_seconds",
+                defaults.swimming_observe_seconds,
+            )
+        ),
+        "swimming_observe_min_observations": int(
+            detector.get(
+                "swimming_observe_min_observations",
+                defaults.swimming_observe_min_observations,
+            )
+        ),
+        "swimming_forward_window_seconds": float(
+            detector.get(
+                "swimming_forward_window_seconds",
+                defaults.swimming_forward_window_seconds,
+            )
+        ),
+        "swimming_forward_min_observations": int(
+            detector.get(
+                "swimming_forward_min_observations",
+                defaults.swimming_forward_min_observations,
+            )
+        ),
+        "swimming_forward_min_net_body_lengths": float(
+            detector.get(
+                "swimming_forward_min_net_body_lengths",
+                defaults.swimming_forward_min_net_body_lengths,
+            )
+        ),
+        "swimming_forward_min_straightness": float(
+            detector.get(
+                "swimming_forward_min_straightness",
+                defaults.swimming_forward_min_straightness,
+            )
+        ),
+        "swimming_horizontal_max_angle_deg": float(
+            detector.get(
+                "swimming_horizontal_max_angle_deg",
+                defaults.swimming_horizontal_max_angle_deg,
+            )
+        ),
+        "swimming_horizontal_min_pose_observations": int(
+            detector.get(
+                "swimming_horizontal_min_pose_observations",
+                defaults.swimming_horizontal_min_pose_observations,
+            )
+        ),
+        "swimming_horizontal_aspect_ratio": float(
+            detector.get(
+                "swimming_horizontal_aspect_ratio",
+                defaults.swimming_horizontal_aspect_ratio,
+            )
+        ),
+        "swimming_horizontal_min_motion_body_lengths": float(
+            detector.get(
+                "swimming_horizontal_min_motion_body_lengths",
+                defaults.swimming_horizontal_min_motion_body_lengths,
+            )
+        ),
+        "tracker": str(
+            detector.get("tracker", defaults.tracker) or defaults.tracker
+        ),
+        "bytetrack_high_thresh": float(
+            detector.get(
+                "bytetrack_high_thresh", defaults.bytetrack_high_thresh
+            )
+        ),
+        "bytetrack_low_thresh": float(
+            detector.get("bytetrack_low_thresh", defaults.bytetrack_low_thresh)
+        ),
+        "bytetrack_new_track_thresh": float(
+            detector.get(
+                "bytetrack_new_track_thresh",
+                defaults.bytetrack_new_track_thresh,
+            )
+        ),
+        "bytetrack_match_thresh": float(
+            detector.get(
+                "bytetrack_match_thresh", defaults.bytetrack_match_thresh
+            )
+        ),
+        "bytetrack_track_buffer": int(
+            detector.get(
+                "bytetrack_track_buffer", defaults.bytetrack_track_buffer
+            )
+        ),
+        "bytetrack_fuse_score": _as_bool(
+            detector.get("bytetrack_fuse_score", defaults.bytetrack_fuse_score)
+        ),
+        "tube_model_path": str(
+            detector.get("tube_model_path")
+            or detector.get("tube_model")
+            or defaults.tube_model_path
+        ),
+        "tube_conf": float(
+            detector.get("tube_conf", defaults.tube_conf)
+        ),
+        "tube_imgsz": int(
+            detector.get("tube_imgsz", defaults.tube_imgsz)
+        ),
+        "tube_device": (
+            detector.get("tube_device", defaults.tube_device) or None
+        ),
+        "tube_confirm_hits": int(
+            detector.get("tube_confirm_hits", defaults.tube_confirm_hits)
+        ),
+        "tube_overlap_hits": int(
+            detector.get("tube_overlap_hits", defaults.tube_overlap_hits)
+        ),
+        "tube_min_overlap": float(
+            detector.get("tube_min_overlap", defaults.tube_min_overlap)
         ),
         "det_conf": float(conf_val) if conf_val is not None else None,
         "distance_adaptive": _as_bool(
@@ -417,6 +814,9 @@ def pipeline_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "drowning_package_weight": float(
             detector.get("drowning_package_weight", defaults.drowning_package_weight)
+        ),
+        "alert_confirm_hits": int(
+            detector.get("alert_confirm_hits", defaults.alert_confirm_hits)
         ),
         "force_underwater": _as_bool(
             processing.get("force_underwater", defaults.force_underwater)

@@ -9,5 +9,6 @@
   "min_water_ratio": 0.0,
   "exclude_platforms": true,
   "platform_class_ids": [8],
+  "platform_confirm_hits": 2,
   "zones": []
 }

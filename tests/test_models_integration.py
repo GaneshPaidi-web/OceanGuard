@@ -126,11 +126,16 @@ class RiskIntegrationTests(unittest.TestCase):
 
 
 class ConfigAndPipelineTests(unittest.TestCase):
-    def test_config_points_to_coco_detector_and_drowningpackage(self):
+    def test_config_points_to_hybrid_detectors_and_drowningpackage(self):
         cfg = load_config()
         kwargs = pipeline_kwargs(cfg)
-        self.assertTrue(Path(kwargs["onnx_path"]).is_file())
+        self.assertTrue(Path(kwargs["onnx_path"]).exists())
         self.assertEqual(Path(kwargs["onnx_path"]).name, "dfine_s_coco.onnx")
+        self.assertTrue(kwargs["use_dfine"])
+        self.assertTrue(kwargs["dfine_platform_only"])
+        self.assertAlmostEqual(kwargs["dfine_platform_conf"], 0.40)
+        self.assertTrue(kwargs["use_yolo"])
+        self.assertEqual(kwargs["yolo_model_path"], "best.pt")
         self.assertTrue(kwargs["use_drowning_package"])
         self.assertEqual(Path(kwargs["drowning_package_dir"]).name, "drowningpackage")
 
@@ -141,15 +146,18 @@ class ConfigAndPipelineTests(unittest.TestCase):
         cfg = load_config()
         kwargs = pipeline_kwargs(cfg)
         # Explicitly exercise the HF swimmer model, independent of the
-        # production default (which now points at COCO D-FINE). Its scores
-        # are much lower, so pin a permissive threshold for this smoke test.
+        # production default (hybrid: YOLO persons + D-FINE platforms). Its
+        # scores are much lower, so pin a permissive threshold for this
+        # smoke test and disable YOLO so D-FINE is the sole detector.
         kwargs["onnx_path"] = str(DFINE_SWIMMER_DIR)
+        kwargs["use_dfine"] = True
+        kwargs["use_yolo"] = False
         kwargs["det_conf"] = 0.25
         pipeline = DetectionPipeline(config=PipelineConfig(**kwargs))
         try:
             self.assertEqual(pipeline._backend, "hf")
             self.assertEqual(pipeline._person_class_ids, {1})
-            self.assertEqual(pipeline._platform_class_ids, {0, 3})
+            self.assertEqual(pipeline._platform_class_ids, {0, 2, 3, 4})
 
             cap = cv2.VideoCapture(str(SAMPLE_VIDEO))
             self.assertTrue(cap.isOpened())

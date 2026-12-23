@@ -6,7 +6,7 @@ OceanGuard AI — drowning detection web application.
 The original Flask app only drew a frame counter on the video.  This version
 runs the full detection pipeline:
 
-    upload -> background job -> D-FINE + pose + risk engine -> annotated MP4
+    upload -> background job -> YOLO / D-FINE + pose + risk engine -> annotated MP4
            -> de-duplicated alert log -> results dashboard
 
 It also serves a live MJPEG dashboard (``/stream``) so the same pipeline can
@@ -85,7 +85,11 @@ if not GEOFENCE_PATH.is_absolute():
     GEOFENCE_PATH = BASE_DIR / GEOFENCE_PATH
 ONNX_PATH = DEFAULT_PROFILE["detector"]["onnx"]
 POSE_MODEL_PATH = DEFAULT_PROFILE["detector"]["pose"]
-YOLO_MODEL_PATH = DEFAULT_PROFILE["detector"].get("yolo_model", "yolo11s.pt")
+YOLO_MODEL_PATH = DEFAULT_PROFILE["detector"].get("yolo_model", "best.pt")
+USE_DFINE = bool(DEFAULT_PROFILE["detector"].get("use_dfine", True))
+DFINE_PLATFORM_ONLY = bool(
+    DEFAULT_PROFILE["detector"].get("dfine_platform_only", True)
+)
 
 
 def geofence_path_for_role(role: str):
@@ -572,7 +576,7 @@ def results(job_id: str):
         "camera_role_label": CAMERA_ROLE_LABELS.get(job_role, job_role),
         "processing": job.status in ("queued", "running"),
         "scene_type": "surface",
-        "conf_threshold": profile_conf if profile_conf is not None else "0.45",
+        "conf_threshold": profile_conf if profile_conf is not None else "0.15",
         "width": 0,
         "height": 0,
         "fps": 0,
@@ -641,7 +645,7 @@ def results(job_id: str):
             "scene_type": stats.get("scene_type", "surface"),
             "conf_threshold": stats.get(
                 "conf_threshold",
-                profile_conf if profile_conf is not None else 0.45,
+                profile_conf if profile_conf is not None else 0.15,
             ),
             "width": stats.get("width", 0),
             "height": stats.get("height", 0),
@@ -1224,6 +1228,14 @@ def health():
         "camera_role": DEFAULT_CAMERA_ROLE,
         "onnx": ONNX_PATH,
         "yolo_model": YOLO_MODEL_PATH,
+        "use_dfine": USE_DFINE,
+        "dfine_platform_only": DFINE_PLATFORM_ONLY,
+        "dfine_platform_conf": float(
+            DEFAULT_PROFILE["detector"].get("dfine_platform_conf", 0.40)
+        ),
+        "use_yolo": bool(
+            DEFAULT_PROFILE["detector"].get("use_yolo", True)
+        ),
         "pose_model": POSE_MODEL_PATH,
         "drowning_package": DEFAULT_PROFILE["detector"].get(
             "drowning_package"
@@ -1409,7 +1421,23 @@ class LiveStreamer:
                                     or "Person crossed the safety geofence"
                                 ),
                             })
-                        if entry["event"] and entry["risk_level"] in ("DROWNING", "DISTRESS"):
+                        if entry.get("swimming_override"):
+                            track_id = entry.get("track_id")
+                            self._alerts = deque(
+                                (
+                                    alert for alert in self._alerts
+                                    if not (
+                                        alert.get("track_id") == track_id
+                                        and alert.get("alert_type", "RISK") == "RISK"
+                                    )
+                                ),
+                                maxlen=MAX_ALERTS_KEPT,
+                            )
+                        if (
+                            entry["event"]
+                            and not entry.get("alert_pending")
+                            and entry["risk_level"] in ("DROWNING", "DISTRESS")
+                        ):
                             self._alerts.append({
                                 "timestamp": entry["timestamp"],
                                 "track_id": entry["track_id"],
@@ -1575,7 +1603,16 @@ if __name__ == "__main__":
     print("OCEANGUARD AI — DROWNING DETECTION")
     print("------------------------------------")
     print("Project:", BASE_DIR)
-    print("D-FINE:  ", ONNX_PATH)
+    if not USE_DFINE:
+        detector_mode = "YOLO-only"
+    elif DFINE_PLATFORM_ONLY:
+        detector_mode = "YOLO + D-FINE platform detection"
+    else:
+        detector_mode = "D-FINE + YOLO ensemble"
+    print("Detector:", detector_mode)
+    print("YOLO:    ", YOLO_MODEL_PATH)
+    if USE_DFINE:
+        print("D-FINE:  ", ONNX_PATH)
     print("Pose:    ", POSE_MODEL_PATH)
     print("Package: ", CONFIG["detector"].get("drowning_package"),
           f"(enabled={CONFIG['detector'].get('use_drowning_package')}, "

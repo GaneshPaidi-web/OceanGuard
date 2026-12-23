@@ -7,25 +7,59 @@
 #   python video_processor.py shore.mp4 --config configs/cameras/shore.yaml
 
 detector:
-  onnx: models/dfine_s_coco.onnx
-  # Lowered from 0.89 after auditing the drowning clips in test_images/shore.
-  # Several genuine in-water subjects score 0.79-0.84 (and one clip has no
-  # person above 0.89), so 0.89 suppressed the whole track.  The water/pose
-  # gates still prevent a low-confidence person on the sand from alerting.
-  conf: 0.45                 # near/large-person threshold
-  distance_adaptive: true
-  # Required D-FINE + YOLO ensemble. Point yolo_model at a fine-tuned
-  # checkpoint containing a `drowning` class to enable direct drowning
-  # classification; stock yolo11s.pt is COCO-only (person/boat/surfboard).
-  yolo_model: yolo11s.pt
-  yolo_conf: 0.05
+  # Hybrid default: YOLO best.pt supplies person/drowning boxes; D-FINE runs
+  # in platform-only mode for boats/surfboards and suppresses DROWNING /
+  # DISTRESS for passengers on them.
+  use_dfine: true
+  use_yolo: true
+  dfine_platform_only: true
+  dfine_platform_conf: 0.40
+  platform_box_confirm_hits: 2
+  yolo_model: best.pt
+  yolo_conf: 0.02
   yolo_imgsz: 640
   yolo_device: null
-  yolo_drowning_alert_conf: 0.60
-  # Raised from 0.50: distant beachgoers at 0.50-0.60 were generating a large
-  # number of false DISTRESS/DROWNING tracks on the busy beach clip.  The
-  # requested drowning subjects are large/near and still clear this gate.
-  conf_far: 0.20             # far/small-person threshold
+  yolo_drowning_alert_conf: 0.30
+  yolo_drowning_confirm_hits: 2
+  yolo_drowning_min_risk_score: 0.20
+  yolo_drowning_min_water_ratio: 0.20
+  yolo_drowning_ema_alpha: 0.50
+  yolo_drowning_exit_conf: 0.20
+  # Track-level observe-then-decide: keep DROWNING while observing, defer the
+  # alert, and confirm swimmer only when the tracked person changes location.
+  swimming_track_override: true
+  swimming_move_min_body_lengths: 1.0
+  swimming_move_min_observations: 2
+  swimming_observe_seconds: 1.5
+  swimming_observe_min_observations: 3
+  tracker: bytetrack          # custom = legacy IoU/distance PersonTracker
+  bytetrack_high_thresh: 0.10
+  bytetrack_low_thresh: 0.05
+  bytetrack_new_track_thresh: 0.10
+  bytetrack_match_thresh: 0.8
+  bytetrack_track_buffer: 3
+  bytetrack_fuse_score: false
+  # Optional separate tube/flotation detector (empty path = disabled). Train
+  # and validate a small checkpoint before enabling; suppression remains
+  # gated on persistent tube+person overlap and calm posture with no active
+  # distress cue.
+  tube_model_path: ""
+  tube_conf: 0.25
+  tube_imgsz: 640
+  tube_device: null
+  tube_confirm_hits: 2
+  tube_overlap_hits: 2
+  tube_min_overlap: 0.20
+  # Stock COCO D-FINE platform detector (boat / surfboard). For the legacy
+  # D-FINE person ensemble keep this path and set dfine_platform_only: false.
+  # The optional models/dfine_swimmer has buoy/life_saving_appliances classes,
+  # but emits hundreds of false platform boxes at 0.20; validate before use.
+  onnx: models/dfine_s_coco.onnx
+  conf: 0.15                 # best.pt runs low; near/large-person threshold
+  distance_adaptive: true
+  # Lowered from 0.45 because best.pt emits many genuine people boxes at
+  # 0.15-0.40. This threshold still filters the very low-confidence noise.
+  conf_far: 0.10             # far/small-person threshold
   far_box_ratio: 0.12
   near_box_ratio: 0.28
   camera_role: shore
@@ -36,10 +70,10 @@ detector:
   use_behavior_model: false  # set true after training models/behavior_clf.onnx
   use_drowning_package: true
   # The temporal GRU alone is too eager on busy beaches: ordinary waders can
-  # score 0.7-0.9 for distress_drowning.  Keep its contribution below the
-  # DROWNING threshold so it must be corroborated by a motion/pose cue, while
-  # still letting it raise DISTRESS on its own.
-  drowning_package_weight: 0.50
+  # score 0.7-0.9 for distress_drowning. Keep its contribution below the
+  # DISTRESS threshold (0.36) so motion/pose cues must corroborate it.
+  drowning_package_weight: 0.35
+  alert_confirm_hits: 2
   superres: true
   enable_sonar: true
   enable_water_mask: true
@@ -54,6 +88,7 @@ geofence:
   # geofence breaches/crossings here; use configs/cameras/pole.yaml for that.
   enabled: false
   config_file: configs/geofence.json
+  platform_confirm_hits: 2
   dynamic_water_mode: true
   require_in_water: true
   anchor: feet

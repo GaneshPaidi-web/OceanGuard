@@ -10,23 +10,56 @@
 # sample "water / beyond pole line" polygon with the real line for your camera.
 
 detector:
+  # Hybrid default: YOLO best.pt supplies person/drowning boxes; D-FINE runs
+  # in platform-only mode for boats/surfboards.
+  use_dfine: true
+  use_yolo: true
+  dfine_platform_only: true
+  dfine_platform_conf: 0.40
+  platform_box_confirm_hits: 2
+  yolo_model: best.pt
+  yolo_conf: 0.02
+  yolo_imgsz: 640
+  yolo_device: null
+  yolo_drowning_alert_conf: 0.30
+  yolo_drowning_confirm_hits: 2
+  yolo_drowning_min_risk_score: 0.20
+  yolo_drowning_min_water_ratio: 0.20
+  yolo_drowning_ema_alpha: 0.50
+  yolo_drowning_exit_conf: 0.20
+  swimming_track_override: false   # pole profile is geofence-only
+  tracker: bytetrack          # custom = legacy IoU/distance PersonTracker
+  bytetrack_high_thresh: 0.10
+  bytetrack_low_thresh: 0.05
+  bytetrack_new_track_thresh: 0.10
+  bytetrack_match_thresh: 0.8
+  bytetrack_track_buffer: 3
+  bytetrack_fuse_score: false
+  # Optional separate tube/flotation detector (empty path = disabled). This
+  # profile disables risk classification, so tube suppression would only log
+  # on_tube context; keep disabled unless needed for diagnostics.
+  tube_model_path: ""
+  tube_conf: 0.25
+  tube_imgsz: 640
+  tube_device: null
+  tube_confirm_hits: 2
+  tube_overlap_hits: 2
+  tube_min_overlap: 0.20
+  # Stock COCO D-FINE platform detector (boat / surfboard). For the legacy
+  # D-FINE person ensemble keep this path and set dfine_platform_only: false.
+  # The optional models/dfine_swimmer has buoy/life_saving_appliances classes,
+  # but emits hundreds of false platform boxes at 0.20; validate before use.
   onnx: models/dfine_s_coco.onnx
-  conf: 0.25                 # low threshold for small/far people
+  conf: 0.15                 # low YOLO threshold for small/far people
   distance_adaptive: false   # one fixed threshold for this camera
   # 1280x1280 tiles are downscaled to the 640x640 ONNX input, which gives
-  # roughly 2x the effective resolution of a full-frame 640 inference.
+  # roughly 2x the effective resolution of a full-frame 640 inference
+  # (legacy D-FINE mode only).
   tile_w: 1280
   tile_h: 1280
   overlap: 0.25
   batch_size: 8
-  tta: true                  # flip TTA improves small-person recall
-  # Required D-FINE + YOLO ensemble; same weights/threshold settings as the
-  # pipeline defaults (no direct drowning alerting in this profile).
-  yolo_model: yolo11s.pt
-  yolo_conf: 0.05
-  yolo_imgsz: 640
-  yolo_device: null
-  yolo_drowning_alert_conf: 0.60
+  tta: true                  # flip TTA improves small-person recall (D-FINE)
   camera_role: pole
   enable_pose: false
   classify_risk: false
@@ -63,3 +96,4 @@ geofence:
   # flotation aid; treating it as a platform hid real swimmers crossing the
   # water boundary on this camera.
   platform_class_ids: [8]
+  platform_confirm_hits: 2

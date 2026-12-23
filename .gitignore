@@ -72,6 +72,8 @@ models/*.task
 
 # Training datasets (images/annotations), not runtime assets
 models/pose/
+# Optional fine-tuned checkpoint directory (copy of best.pt / HF weights)
+models/best/
 
 # Runtime camera calibration: local coordinates, created by the app on save
 configs/camera_locations.json

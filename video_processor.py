@@ -286,6 +286,15 @@ class VideoProcessor:
         alerts: List[dict] = []
         alerted: set = set()
         prev_levels: Dict[int, str] = {}
+        # Observe-then-decide: alert-worthy entries for a track that is still
+        # being observed are held here.  If the track moves (swimmer) they are
+        # discarded; if the clip ends with no location change they are emitted
+        # as the deferred drowning/distress alert.
+        pending_risk_alerts: Dict[int, dict] = {}
+        required_alert_hits = max(
+            1,
+            int(getattr(self.pipeline.config, "alert_confirm_hits", 1) or 1),
+        )
         track_summary: Dict[int, dict] = {}
         max_risk_seen: Dict[int, str] = {}
         risk_people_by_track: Dict[int, dict] = {}
@@ -309,9 +318,12 @@ class VideoProcessor:
             "mouth_at_water", "face_down",
             "arm_motion", "arm_push_down", "arm_flail",
             "leg_motion", "leg_asymmetry", "leg_coordination",
-            "risk_cues", "source",
+            "risk_cues", "source", "yolo_label",
+            "activity_label", "swimming_override",
+            "movement_verdict", "alert_pending",
             "geofence_breach", "geofence_event", "geofence_zone",
-            "on_platform", "x1", "y1", "x2", "y2", "reasons",
+            "on_platform", "on_tube", "tube_overlap", "tube_suppressed",
+            "x1", "y1", "x2", "y2", "reasons",
         ])
 
         # Optional feature dump for tools/train_risk_model.py.  The ``label``
@@ -378,9 +390,22 @@ class VideoProcessor:
                         "best_confidence": 0.0,
                         "reasons": [],
                         "observations": 0,
+                        "swimming": False,
+                        "swimming_override": False,
+                        "activity_label": "",
                     })
                     summary["observations"] += 1
                     summary["last_seen"] = entry["timestamp"]
+                    summary["swimming_override"] = bool(
+                        entry.get("swimming_override")
+                    )
+                    summary["swimming"] = (
+                        summary["swimming"]
+                        or bool(entry.get("swimming_override"))
+                        or bool(entry.get("swimming_track"))
+                    )
+                    if entry.get("activity_label"):
+                        summary["activity_label"] = entry["activity_label"]
                     summary["max_score"] = max(summary["max_score"], score)
                     summary["in_water"] = summary["in_water"] or bool(entry["in_water"])
                     summary["geofence"] = summary["geofence"] or bool(
@@ -392,13 +417,76 @@ class VideoProcessor:
                         summary["reasons"] = entry["reasons"][:3]
                     max_risk_seen[tid] = summary["max_risk"]
 
-                    # Alert on upward transition only
+                    # Alert on upward transition only, after enough
+                    # consecutive confirmed alert-worthy observations.
                     previous = prev_levels.get(tid, "UNKNOWN")
+                    alert_hits = int(
+                        entry.get("alert_hits", required_alert_hits)
+                    )
+                    alert_pending = bool(entry.get("alert_pending"))
+                    swimmer_or_suppressed = bool(
+                        entry.get("swimming_override")
+                        or entry.get("movement_verdict") == "moving"
+                        or summary.get("swimming_override")
+                        or entry.get("platform_suppressed")
+                        or entry.get("tube_suppressed")
+                    )
+                    # A confirmed swimmer (location change observed) or a
+                    # suppressed/normal frame never keeps a held risk alert.
+                    if swimmer_or_suppressed or (
+                        not alert_pending
+                        and level not in ("DROWNING", "DISTRESS")
+                    ):
+                        pending_risk_alerts.pop(tid, None)
                     if (
-                        RISK_PRIORITY.get(level, 0) > RISK_PRIORITY.get(previous, 0)
+                        alert_pending
+                        and entry["confirmed"]
+                        and level in ("DROWNING", "DISTRESS")
+                        and alert_hits >= required_alert_hits
+                    ):
+                        # Hold the alert while observing; keep the first
+                        # alert-worthy snapshot for the final decision.
+                        existing = pending_risk_alerts.get(tid)
+                        if (
+                            existing is None
+                            or RISK_PRIORITY.get(level, 0)
+                            > RISK_PRIORITY.get(existing["risk_level"], 0)
+                        ):
+                            snapshot_name = _save_person_snapshot(
+                                frame,
+                                entry.get("box"),
+                                output_dir,
+                                (
+                                    f"{run_id}_{base}_pending_{tid}_"
+                                    f"{level.lower()}_{entry['frame_index']}.jpg"
+                                ),
+                            )
+                            frame_metrics = _frame_metrics(
+                                frame, entry.get("box")
+                            )
+                            pending_risk_alerts[tid] = {
+                                "timestamp": entry["timestamp"],
+                                "frame": entry["frame_index"],
+                                "track_id": tid,
+                                "risk_level": level,
+                                "alert_type": "RISK",
+                                "geofence_zone": None,
+                                "confidence": entry["confidence"],
+                                "score": entry["score"],
+                                "in_water": entry["in_water"],
+                                "reasons": "; ".join(entry["reasons"][:4]),
+                                "snapshot_name": snapshot_name,
+                                **frame_metrics,
+                            }
+                    elif (
+                        not alert_pending
+                        and not swimmer_or_suppressed
+                        and RISK_PRIORITY.get(level, 0) > RISK_PRIORITY.get(previous, 0)
                         and level in ("DROWNING", "DISTRESS")
                         and entry["confirmed"]
+                        and alert_hits >= required_alert_hits
                     ):
+                        pending_risk_alerts.pop(tid, None)
                         key = (tid, level)
                         if key not in alerted:
                             alerted.add(key)
@@ -489,7 +577,23 @@ class VideoProcessor:
                                 "snapshot_name": snapshot_name,
                                 **frame_metrics,
                             })
-                    prev_levels[tid] = level
+                    # Only confirmed observations advance the alert transition
+                    # state, and risk-worthy levels wait until the confirmation
+                    # hit requirement is met. A track can become DROWNING while
+                    # it is still unconfirmed (e.g. on its second hit) or on
+                    # its first alert-worthy confirmed observation; advancing
+                    # state early would make the first fully confirmed
+                    # observation look like a non-transition and skip the
+                    # snapshot/alert.
+                    if (
+                        entry["confirmed"]
+                        and not alert_pending
+                        and (
+                            level not in ("DROWNING", "DISTRESS")
+                            or alert_hits >= required_alert_hits
+                        )
+                    ):
+                        prev_levels[tid] = level
 
                     feats = entry.get("features") or {}
                     csv_writer.writerow([
@@ -528,10 +632,18 @@ class VideoProcessor:
                             )
                         ),
                         entry["source"],
+                        entry.get("yolo_label", ""),
+                        entry.get("activity_label", ""),
+                        entry.get("swimming_override", False),
+                        entry.get("movement_verdict", ""),
+                        entry.get("alert_pending", False),
                         entry.get("geofence_breach", False),
                         entry.get("geofence_event", False),
                         entry.get("geofence_zone") or "",
                         entry.get("on_platform", False),
+                        entry.get("on_tube", False),
+                        round(float(entry.get("tube_overlap", 0.0) or 0.0), 3),
+                        entry.get("tube_suppressed", False),
                         round(entry["box"][0], 2),
                         round(entry["box"][1], 2),
                         round(entry["box"][2], 2),
@@ -618,8 +730,87 @@ class VideoProcessor:
             return ProcessingResult(success=False, error="Could not write output video.")
 
         # --------------------------------------------------
+        # OBSERVE-THEN-DECIDE FINALIZATION
+        # --------------------------------------------------
+        # Track-level swimming override is the final verdict for that track:
+        # clear earlier frame-level DROWNING/DISTRESS summaries and risk
+        # alerts from the same track.  A later acute-distress frame clears
+        # `swimming_override` in the loop above, so real deterioration after
+        # swimming still alerts.
+        swimming_override_tracks = {
+            tid for tid, summary in track_summary.items()
+            if summary.get("swimming_override")
+        }
+        # Any still-held alert for a track that never changed location is
+        # emitted now (end of clip): the observation is over and the person
+        # stayed in one place, so the drowning/distress alert finally fires.
+        for tid, candidate in list(pending_risk_alerts.items()):
+            if tid in swimming_override_tracks:
+                continue
+            alert = dict(candidate)
+            alert["reasons"] = (
+                alert.get("reasons", "")
+                + "; confirmed after observation: no location change"
+            ).strip("; ")
+            alerts.append(alert)
+            previous_person = risk_people_by_track.get(tid)
+            if (
+                previous_person is None
+                or RISK_PRIORITY.get(alert["risk_level"], 0)
+                > RISK_PRIORITY.get(previous_person["risk_level"], 0)
+            ):
+                risk_people_by_track[tid] = {
+                    "track_id": tid,
+                    "risk_level": alert["risk_level"],
+                    "timestamp": alert["timestamp"],
+                    "confidence": alert["confidence"],
+                    "score": alert["score"],
+                    "in_water": alert["in_water"],
+                    "snapshot_name": alert["snapshot_name"],
+                    "reasons": alert["reasons"],
+                    **{
+                        key: alert[key]
+                        for key in (
+                            "frame_width", "frame_height", "frame_x",
+                            "frame_y", "bbox_height_ratio",
+                        )
+                        if key in alert
+                    },
+                }
+        pending_risk_alerts.clear()
+
+        # --------------------------------------------------
+        # STATS
+        # --------------------------------------------------
+        for tid in swimming_override_tracks:
+            summary = track_summary[tid]
+            summary["max_risk"] = "NORMAL"
+            summary["reasons"] = [
+                "Classified as swimming (tracked person changed location)"
+            ]
+            summary["activity_label"] = "swimming"
+        if swimming_override_tracks:
+            alerts = [
+                alert for alert in alerts
+                if not (
+                    alert.get("alert_type", "RISK") == "RISK"
+                    and alert.get("track_id") in swimming_override_tracks
+                )
+            ]
+            risk_people_by_track = {
+                tid: person
+                for tid, person in risk_people_by_track.items()
+                if not (
+                    tid in swimming_override_tracks
+                    and person.get("risk_level") in ("DROWNING", "DISTRESS")
+                )
+            }
+
+        # --------------------------------------------------
         # ALERT CSV
         # --------------------------------------------------
+        # Written after the swimmer reconciliation so alerts withdrawn for a
+        # track later confirmed as swimming do not reappear in the file.
         with alerts_csv_path.open("w", newline="", encoding="utf-8") as fh:
             writer_csv = csv.writer(fh)
             writer_csv.writerow([
@@ -636,9 +827,6 @@ class VideoProcessor:
                     alert["in_water"], alert["reasons"],
                 ])
 
-        # --------------------------------------------------
-        # STATS
-        # --------------------------------------------------
         # Keep the scene-level water flag based on every detected track, not
         # just the tracks that survive the shore summary filter.
         all_tracks_in_water = any(
@@ -683,6 +871,7 @@ class VideoProcessor:
             "drowning_count": len(drowning_tracks),
             "distress_count": len(distress_tracks),
             "normal_count": len(normal_tracks),
+            "swimming_override_count": len(swimming_override_tracks),
             "unknown_count": len(unknown_tracks),
             "geofence_count": sum(
                 1 for s in track_summary.values() if s.get("geofence")
@@ -927,16 +1116,15 @@ def main():
     parser.add_argument(
         "--yolo",
         default=None,
-        help="Ultralytics YOLO checkpoint for the required D-FINE + YOLO "
-             "ensemble (default: yolo11s.pt). Point at a fine-tuned "
-             "checkpoint with a `drowning` class to enable direct drowning "
-             "classification.",
+        help="Ultralytics YOLO checkpoint (default: best.pt, fine-tuned "
+             "drowning/swimming detector). Use YOLO_MODEL to override.",
     )
     parser.add_argument(
         "--yolo-conf",
         type=float,
         default=None,
-        help="Raw YOLO detection floor before the ensemble merge (default 0.05)",
+        help="Raw YOLO detection confidence floor (default 0.02; final "
+             "person threshold is --conf/--conf-far)",
     )
     parser.add_argument("--pose", default=None)
     parser.add_argument("--conf", type=float, default=None,

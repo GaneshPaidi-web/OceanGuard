@@ -432,6 +432,7 @@ class _GeofenceTrack:
     clear_since: Optional[float] = None
     zone: Optional[str] = None
     platform_until: float = -1e9
+    platform_hits: int = 0
 
 
 # --------------------------------------------------
@@ -454,6 +455,7 @@ class Geofence:
         exclude_platforms: bool = True,
         platform_class_ids: Sequence[int] = DEFAULT_PLATFORM_CLASS_IDS,
         platform_iou: float = 0.30,
+        platform_confirm_hits: int = 1,
         platform_grace_seconds: float = DEFAULT_PLATFORM_GRACE_SECONDS,
         dynamic_water_mode: bool = False,
         dynamic_water_threshold: float = 0.30,
@@ -470,6 +472,7 @@ class Geofence:
         self.exclude_platforms = bool(exclude_platforms)
         self.platform_class_ids = tuple(int(v) for v in platform_class_ids)
         self.platform_iou = float(platform_iou)
+        self.platform_confirm_hits = max(1, int(platform_confirm_hits))
         self.platform_grace_seconds = float(platform_grace_seconds)
         self.dynamic_water_mode = bool(dynamic_water_mode)
         self.dynamic_water_threshold = float(dynamic_water_threshold)
@@ -562,6 +565,7 @@ class Geofence:
                 data.get("platform_class_ids", DEFAULT_PLATFORM_CLASS_IDS)
             ),
             platform_iou=float(data.get("platform_iou", 0.30)),
+            platform_confirm_hits=int(data.get("platform_confirm_hits", 1)),
             platform_grace_seconds=float(
                 data.get("platform_grace_seconds", DEFAULT_PLATFORM_GRACE_SECONDS)
             ),
@@ -604,6 +608,7 @@ class Geofence:
             "min_water_ratio": self.min_water_ratio,
             "exclude_platforms": self.exclude_platforms,
             "platform_class_ids": list(self.platform_class_ids),
+            "platform_confirm_hits": self.platform_confirm_hits,
             "dynamic_water_mode": self.dynamic_water_mode,
             "water_offset_ratio": self.water_offset_ratio,
             "zones": [z.as_dict() for z in self.zones],
@@ -687,12 +692,11 @@ class Geofence:
         water_mask: Optional[Any] = None,
     ) -> GeofenceState:
         """Update one person track and return its geofence state."""
-        if not self.active:
-            return GeofenceState()
-
         track_id = int(track_id)
         state = self._tracks.get(track_id)
         if state is None:
+            if not self.active and not self.exclude_platforms:
+                return GeofenceState()
             state = _GeofenceTrack()
             self._tracks[track_id] = state
 
@@ -703,12 +707,34 @@ class Geofence:
         )
 
         # ---- platform / boat exclusion with a grace period ----
-        on_platform = self.is_on_platform(
+        # Computed even when the geofence itself is disabled (e.g. shore
+        # profiles): the pipeline uses this to suppress DROWNING/DISTRESS for
+        # passengers on boats / ships / floating objects. The person must
+        # overlap the platform for ``platform_confirm_hits`` consecutive
+        # observations so a single stray box cannot hide a swimmer.
+        on_platform_now = self.is_on_platform(
             box, platform_boxes, frame_width, frame_height
+        )
+        if on_platform_now:
+            state.platform_hits += 1
+        else:
+            state.platform_hits = 0
+        on_platform = (
+            on_platform_now
+            and state.platform_hits >= self.platform_confirm_hits
         )
         if on_platform:
             state.platform_until = timestamp + self.platform_grace_seconds
         excluded = on_platform or timestamp < state.platform_until
+
+        if not self.active:
+            if not excluded:
+                return GeofenceState()
+            return GeofenceState(
+                anchor=anchor_norm,
+                excluded=True,
+                exclusion_reason="person is on a boat/floating object",
+            )
 
         # ---- water gating: people on sand are not geofence breaches ----
         scene = (scene_type or "surface").lower()
